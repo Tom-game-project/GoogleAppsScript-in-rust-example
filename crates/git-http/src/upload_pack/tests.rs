@@ -4,7 +4,8 @@
 //! when `git` / `python3` are not installed.
 
 use super::*;
-use crate::git_server::{CommitItem, apply_git_delta};
+use crate::apply_git_delta;
+use gas_git_storage::CommitItem;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -167,7 +168,8 @@ fn tools_available() -> bool {
 fn git_env(dir: &Path) -> Vec<(String, String)> {
     let home = dir.parent().unwrap_or(dir).join("home");
     let _ = std::fs::create_dir_all(&home);
-    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
+    // crates/git-http -> repository root
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
     let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap_or_default());
     vec![
         ("HOME".into(), home.display().to_string()),
@@ -318,7 +320,7 @@ fn gunzip(data: &[u8]) -> Vec<u8> {
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
-        (k == key).then(|| crate::git_server::percent_decode(&v.replace('+', " ")))
+        (k == key).then(|| crate::percent_decode(&v.replace('+', " ")))
     })
 }
 

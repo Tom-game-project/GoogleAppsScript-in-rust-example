@@ -6,15 +6,17 @@ version = 4
 name = "GoogleAppsScript-in-rust-example"
 version = "0.1.0"
 dependencies = [
- "base64",
- "gix-hash",
- "gix-object",
- "gix-packetline",
- "gix-validate",
- "gix-zlib",
- "serde",
- "serde_json",
- "wit-bindgen",
+ "gas-example-basic",
+ "gas-example-drive",
+ "gas-example-html",
+ "gas-example-resource",
+ "gas-example-spreadsheet",
+ "gas-example-urlfetch",
+ "gas-example-utilities",
+ "gas-example-wasi",
+ "gas-git-admin",
+ "gas-git-http",
+ "gas-git-repo-api",
 ]
 
 [[package]]
@@ -177,6 +179,126 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "gas-example-basic"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-drive"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-html"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-resource"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-spreadsheet"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-urlfetch"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-utilities"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-example-wasi"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-git-admin"
+version = "0.1.0"
+dependencies = [
+ "gas-git-storage",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-git-http"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "gas-git-repo-query",
+ "gas-git-storage",
+ "gix-hash",
+ "gix-object",
+ "gix-packetline",
+ "gix-validate",
+ "gix-zlib",
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-git-repo-api"
+version = "0.1.0"
+dependencies = [
+ "gas-git-repo-query",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-git-repo-query"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "gas-git-storage",
+ "gix-hash",
+ "gix-object",
+ "gix-packetline",
+ "gix-validate",
+ "gix-zlib",
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-git-storage"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "gix-hash",
+ "gix-object",
+ "gix-packetline",
+ "gix-validate",
+ "gix-zlib",
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
 
 [[package]]
 name = "generic-array"
@@ -894,6 +1016,14 @@ dependencies = [
  "serde_json",
  "unicode-ident",
  "wasmparser",
+]
+
+[[package]]
+name = "wit-world-check"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "wit-parser",
 ]
 
 [[package]]

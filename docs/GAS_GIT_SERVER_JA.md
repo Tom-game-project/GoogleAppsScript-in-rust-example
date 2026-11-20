@@ -15,7 +15,7 @@ GitHub のリポジトリ URL (`https://github.com/username/project_name.git`) �
 git remote add origin gas::https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec/project_name.git
 ```
 
-サーバー側 (`src/git_server.rs` の `parse_git_path`) とクライアント側 (`tools/git-remote-gas` の `parse_gas_remote_url`) が URL パスを解析し、以下へルーティングします。
+サーバー側 (`crates/git-http/src/routing.rs` の `parse_git_path`) とクライアント側 (`tools/git-remote-gas` の `parse_gas_remote_url`) が URL パスを解析し、以下へルーティングします。
 
 | メソッドとパス (`/exec` 以降) | 用途 |
 | :--- | :--- |
@@ -106,7 +106,7 @@ GAS で最もコストが高いのは Drive API の呼び出しです（1 回あ
 
 大きなリポジトリは `git-remote-gas` が PACK を数 MB 単位に分割して送ります。区切りごとに第一親のコミットへブランチを進めるので、中断しても再実行すれば続きから送れます。
 
-### 1.5 clone / fetch の処理 (`src/upload_pack.rs`)
+### 1.5 clone / fetch の処理 (`crates/git-http/src/upload_pack.rs`)
 
 `git-upload-pack` は `git upload-pack --stateless-rpc` と同じ動作をするよう実装しています（GAS 依存のない独立モジュールで、実際の `git` を相手にしたテストで確認しています）。1 回の HTTP リクエストが 1 往復分で、`done` を含むリクエストにだけ PACK を返します。
 
@@ -134,9 +134,9 @@ GAS で最もコストが高いのは Drive API の呼び出しです（1 回あ
   - **ブラウザ側キャッシュ**: コミット一覧と差分は IndexedDB に保存し（使えない場合は CacheStorage → localStorage）、2 回目以降はサーバーへ問い合わせません。キーに HEAD のコミット ID を含むため、push 後は自動的に再取得します。
 - Web UI の HTML (`dist/index.html`) は Wasm に埋め込まず、`clasp push` で GAS の HTML ファイル `index` としてアップロードします。サーバーは実行時に `HtmlService.createHtmlOutputFromFile("index")` で読み込み、初期状態の JSON を差し込んで返します。
 
-### 1.7 サーバーサイド (`src/git_server.rs`) における `gitoxide` の役割
+### 1.7 サーバーサイド (`crates/git-storage`, `crates/git-http`) における `gitoxide` の役割
 
-| 使用クレート | GAS Git Server (`src/git_server.rs`) での用途 |
+| 使用クレート | GAS Git Server での用途 |
 | :--- | :--- |
 | **`gix-packetline`** | Smart HTTP v1 の pkt-line 形式のエンコード・デコード。対象は `# service=…`、空リポジトリの `capabilities^{}`、`want`/`have`/`done`、`side-band-64k`、`report-status` |
 | **`gix-object`** | Git オブジェクト (`Blob`, `Tree`, `Commit`, `Tag`) の loose 形式ヘッダの生成と、ゼロコピーパース (`ObjectRef::from_loose` / `from_bytes`) によるコミットグラフ・ツリーの探索 |

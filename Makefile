@@ -3,8 +3,10 @@
 #
 #   make            -> build-pack (dist/main.js + dist/index.html + dist/appsscript.json)
 #   make push       -> build-pack + clasp push
-#   make check      -> cargo test + TypeScript type check
+#   make check      -> cargo test + TypeScript type check + WIT world boundary check
+#   make check-worlds -> only the WIT world boundary check
 #   make BUILD=debug ...   fast unoptimized Rust build for local iteration
+#   make EXAMPLES=0 ...    Git server only (WIT world `git-server`; no GAS API samples)
 #
 # Every target below is a real file whose prerequisites are listed explicitly
 # (no wildcards), so a second `make` with no source changes does nothing.
@@ -12,9 +14,10 @@
 # Dependency graph (independent branches run in parallel; see MAKEFLAGS):
 #
 #   Gleam sources ──► dist/index.html ─────────────────────────────┐
-#   Rust + WIT ──► *.wasm ──► target/jco/*.js ─┬─► dist/main.js ───┼─► build-pack
-#                                              └─► typecheck stamp ┤
-#   appsscript.json ──► dist/appsscript.json ──────────────────────┘
+#   Rust + WIT ──► *.wasm ─┬─► target/jco/*.js ─┬─► dist/main.js ───┼─► build-pack
+#                          │                    └─► typecheck stamp ┤
+#                          └─► world-check stamp (per-crate WIT) ───┤
+#   appsscript.json ──► dist/appsscript.json ───────────────────────┘
 #
 # dist/index.html is NOT embedded into the Wasm binary: it is pushed by clasp as the
 # GAS HTML file "index" and read at runtime (HtmlService.createHtmlOutputFromFile).
@@ -34,6 +37,8 @@ MAKEFLAGS += --jobs=$(NPROC) --output-sync=target
 endif
 
 BUILD ?= release
+# 1: world `gas-app` (Git server + GAS API samples, default). 0: world `git-server` (Git server only).
+EXAMPLES ?= 1
 
 CRATE_FILE_NAME := GoogleAppsScript_in_rust_example
 ifeq ($(BUILD), release)
@@ -42,6 +47,25 @@ ifeq ($(BUILD), release)
 else
     WASM_SRC := target/wasm32-wasip2/debug/$(CRATE_FILE_NAME).wasm
     CARGO_FLAGS := --target wasm32-wasip2 --locked
+endif
+
+ifeq ($(EXAMPLES), 0)
+    CARGO_FEATURES := --no-default-features
+    TSCONFIG := tsconfig.git-server.json
+    APP_WORLD := git-server
+else
+    CARGO_FEATURES :=
+    TSCONFIG := tsconfig.json
+    APP_WORLD := gas-app
+endif
+CARGO_FLAGS += $(CARGO_FEATURES)
+
+# BUILD / EXAMPLES change the outputs without touching any source file, so the current values are kept in
+# a file that is rewritten only when they change; every artifact derived from them depends on it.
+BUILD_CONFIG := target/.build-config
+BUILD_CONFIG_LINE := BUILD=$(BUILD) EXAMPLES=$(EXAMPLES)
+ifneq ($(BUILD_CONFIG_LINE),$(shell cat $(BUILD_CONFIG) 2>/dev/null))
+    $(shell mkdir -p target && echo '$(BUILD_CONFIG_LINE)' > $(BUILD_CONFIG))
 endif
 
 JCO_OUT_DIR := target/jco
@@ -59,6 +83,7 @@ DIST_HTML := dist/index.html
 DIST_JS := dist/main.js
 DIST_MANIFEST := dist/appsscript.json
 TYPECHECK_STAMP := target/.typecheck.stamp
+WORLD_CHECK_STAMP := target/.world-check.stamp
 
 # ---------------------------------------------------------------------------
 # Source lists (explicit; keep in sync with `git ls-files`)
@@ -131,6 +156,8 @@ JS_SHIMS := \
 
 WIT_SRCS := \
 	wit/world.wit \
+	wit/git.wit \
+	wit/examples.wit \
 	wit/deps/google-apps-script-cacheservice-0.1.0-alpha/package.wit \
 	wit/deps/google-apps-script-calendarapp-0.1.0-alpha/package.wit \
 	wit/deps/google-apps-script-contentservice-0.1.0-alpha/package.wit \
@@ -175,15 +202,56 @@ WIT_SRCS := \
 	wit/deps/wasi-sockets/types.wit \
 	wit/deps/wasi-sockets/world.wit
 
-# Guest (Rust) sources: everything cargo reads to produce the component
+# Guest (Rust) sources: everything cargo reads to produce the component.
+# One crate per WIT world (crates/); the root crate only links them (src/lib.rs).
+# (crates/git-http/src/upload_pack/tests.rs is test-only and therefore not listed.)
 RS_SRCS := \
 	Cargo.toml \
 	Cargo.lock \
 	src/lib.rs \
-	src/args.rs \
-	src/git_server.rs \
-	src/upload_pack.rs \
+	crates/git-storage/Cargo.toml \
+	crates/git-storage/src/lib.rs \
+	crates/git-storage/src/store.rs \
+	crates/git-repo-query/Cargo.toml \
+	crates/git-repo-query/src/lib.rs \
+	crates/git-repo-query/src/query.rs \
+	crates/git-http/Cargo.toml \
+	crates/git-http/src/lib.rs \
+	crates/git-http/src/args.rs \
+	crates/git-http/src/commit_browser.rs \
+	crates/git-http/src/handlers.rs \
+	crates/git-http/src/routing.rs \
+	crates/git-http/src/smart_http.rs \
+	crates/git-http/src/upload_pack.rs \
+	crates/git-http/src/web_ui.rs \
+	crates/git-repo-api/Cargo.toml \
+	crates/git-repo-api/src/lib.rs \
+	crates/git-admin/Cargo.toml \
+	crates/git-admin/src/lib.rs \
+	crates/examples/basic/Cargo.toml \
+	crates/examples/basic/src/lib.rs \
+	crates/examples/drive/Cargo.toml \
+	crates/examples/drive/src/lib.rs \
+	crates/examples/html/Cargo.toml \
+	crates/examples/html/src/lib.rs \
+	crates/examples/resource/Cargo.toml \
+	crates/examples/resource/src/lib.rs \
+	crates/examples/spreadsheet/Cargo.toml \
+	crates/examples/spreadsheet/src/lib.rs \
+	crates/examples/urlfetch/Cargo.toml \
+	crates/examples/urlfetch/src/lib.rs \
+	crates/examples/utilities/Cargo.toml \
+	crates/examples/utilities/src/lib.rs \
+	crates/examples/wasi/Cargo.toml \
+	crates/examples/wasi/src/lib.rs \
 	$(WIT_SRCS)
+
+# WIT world boundary check (tools/check_wit_worlds.sh): host-side checker + clippy policy.
+WORLD_CHECK_SRCS := \
+	tools/check_wit_worlds.sh \
+	tools/wit-world-check/Cargo.toml \
+	tools/wit-world-check/src/main.rs \
+	clippy.toml
 
 # Node toolchain inputs (jco / webpack / babel / tsc versions and settings)
 NODE_DEPS := \
@@ -192,10 +260,12 @@ NODE_DEPS := \
 
 WEBPACK_SRCS := \
 	main.ts \
+	examples.ts \
 	textencoderdecoder.ts \
 	webpack.config.js \
 	babel.config.json \
-	tsconfig.json
+	tsconfig.json \
+	tsconfig.git-server.json
 
 JCO_MAPS := \
 	--map 'example:resouceex/example-resource=$(JCO_SHIM_DIR)/example-resouceex.ts' \
@@ -330,13 +400,17 @@ $(DIST_HTML): $(GLEAM_SRCS) $(UI_BUNDLER) $(NODE_DEPS)
 # Rust -> WebAssembly component. cargo does not rewrite an up-to-date artifact, so the
 # output is touched to keep make's timestamps consistent (otherwise cargo would be
 # re-invoked on every make run).
-$(WASM_SRC): $(RS_SRCS)
+$(BUILD_CONFIG):
+	@mkdir -p $(@D)
+	@echo '$(BUILD_CONFIG_LINE)' > $@
+
+$(WASM_SRC): $(RS_SRCS) $(BUILD_CONFIG)
 	cargo build $(CARGO_FLAGS)
 	@touch $@
 
 # Glue code generation + GAS V8 fast Base64 / WebAssembly.Module loader patch.
 # Makefile is a prerequisite because it holds the --map table.
-$(JCO_JS): $(WASM_SRC) tools/optimize_jco_gas.mjs $(NODE_DEPS) Makefile
+$(JCO_JS): $(WASM_SRC) tools/optimize_jco_gas.mjs $(NODE_DEPS) Makefile $(BUILD_CONFIG)
 	@mkdir -p $(@D)
 	@echo "pnpm exec jco transpile $(WASM_SRC) -o $(JCO_OUT_DIR) $(JCO_FLAGS) --map ..."
 	@pnpm exec jco transpile $(WASM_SRC) -o $(JCO_OUT_DIR) $(JCO_FLAGS) $(JCO_MAPS)
@@ -346,12 +420,19 @@ $(JCO_JS): $(WASM_SRC) tools/optimize_jco_gas.mjs $(NODE_DEPS) Makefile
 # Bundle for GAS. Type checking runs as a separate, parallel step ($(TYPECHECK_STAMP)).
 # webpack skips writing an unchanged main.js, so touch it to keep the timestamp ahead of
 # its prerequisites (otherwise make would re-run webpack on every invocation).
-$(DIST_JS): $(JCO_JS) $(JS_SHIMS) $(WEBPACK_SRCS) $(NODE_DEPS)
-	pnpm exec webpack
+$(DIST_JS): $(JCO_JS) $(JS_SHIMS) $(WEBPACK_SRCS) $(NODE_DEPS) $(BUILD_CONFIG)
+	pnpm exec webpack --env examples=$(EXAMPLES)
 	@touch $@
 
-$(TYPECHECK_STAMP): $(JCO_JS) $(JS_SHIMS) $(WEBPACK_SRCS) $(NODE_DEPS)
-	pnpm exec tsc --noEmit -p tsconfig.json
+$(TYPECHECK_STAMP): $(JCO_JS) $(JS_SHIMS) $(WEBPACK_SRCS) $(NODE_DEPS) $(BUILD_CONFIG)
+	pnpm exec tsc --noEmit -p $(TSCONFIG)
+	@touch $@
+
+# Every world crate is linked on its own and must import / export nothing outside its WIT world, the deployed
+# component must stay inside $(APP_WORLD), and std host APIs are denied by clippy (see docs/ARCHITECTURE.md).
+# Uses its own target dir, so it runs in parallel with jco / webpack.
+$(WORLD_CHECK_STAMP): $(WASM_SRC) $(RS_SRCS) $(WORLD_CHECK_SRCS)
+	./tools/check_wit_worlds.sh $(APP_WORLD) $(WASM_SRC)
 	@touch $@
 
 $(DIST_MANIFEST): appsscript.json
@@ -364,17 +445,20 @@ build-wasm: $(WASM_SRC)
 
 typecheck: $(TYPECHECK_STAMP)
 
-build-pack: $(DIST_JS) $(DIST_HTML) $(DIST_MANIFEST) $(TYPECHECK_STAMP)
+check-worlds: $(WORLD_CHECK_STAMP)
+
+build-pack: $(DIST_JS) $(DIST_HTML) $(DIST_MANIFEST) $(TYPECHECK_STAMP) $(WORLD_CHECK_STAMP)
 
 push: build-pack
 	pnpm exec clasp push
 
-check: $(TYPECHECK_STAMP)
-	cargo test --locked
+check: $(TYPECHECK_STAMP) $(WORLD_CHECK_STAMP)
+	cargo test --locked --workspace $(CARGO_FEATURES)
 
 # Install pinned Node dependencies exactly as recorded in pnpm-lock.yaml.
 setup:
 	rustup target add wasm32-wasip2
+	rustup component add clippy
 	pnpm install --frozen-lockfile
 
 # Remove all build outputs (dist, target, web/build)
@@ -399,5 +483,5 @@ install-git-remote-gas:
 test-git-e2e: $(DIST_HTML)
 	python3 ./tools/test_gas_git_e2e.py
 
-.PHONY: build-ui build-wasm typecheck build-pack push check setup clean rebuild rebuild-push \
+.PHONY: build-ui build-wasm typecheck check-worlds build-pack push check setup clean rebuild rebuild-push \
 	install-git-remote-gas test-git-e2e

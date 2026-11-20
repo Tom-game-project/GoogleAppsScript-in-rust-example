@@ -1,0 +1,13 @@
+[package]
+name = "gas-example-wasi"
+description = "GAS API sample: wasi-examples"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# World this crate implements (checked by tools/check_wit_worlds.mjs).
+[package.metadata.gas]
+world = "wasi-examples-command"
+
+[dependencies]
+wit-bindgen.workspace = true

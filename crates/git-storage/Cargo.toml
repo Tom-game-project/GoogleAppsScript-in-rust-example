@@ -1,0 +1,22 @@
+[package]
+name = "gas-git-storage"
+description = "Git object store on Google Drive"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# World this crate implements. tools/check_wit_worlds.mjs links the crate on its own and fails the build if it
+# imports or exports anything this world does not declare.
+[package.metadata.gas]
+world = "git-storage"
+
+[dependencies]
+wit-bindgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+gix-hash.workspace = true
+gix-object.workspace = true
+gix-packetline.workspace = true
+gix-zlib.workspace = true
+gix-validate.workspace = true

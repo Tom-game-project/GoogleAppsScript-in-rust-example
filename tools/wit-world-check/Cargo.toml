@@ -1,0 +1,11 @@
+[package]
+name = "wit-world-check"
+description = "Fails if a component imports / exports anything outside its declared WIT world"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Host-side build tool (not part of the GAS component). The versions are the ones wit-bindgen already uses.
+[dependencies]
+anyhow = "1"
+wit-parser = { version = "0.259", default-features = false, features = ["std", "decoding"] }

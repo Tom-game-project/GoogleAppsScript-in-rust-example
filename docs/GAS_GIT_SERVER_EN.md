@@ -15,7 +15,7 @@ The URLs follow GitHub's repository URLs (`https://github.com/username/project_n
 git remote add origin gas::https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec/project_name.git
 ```
 
-Both the Rust server (`parse_git_path` in `src/git_server.rs`) and the client helper (`parse_gas_remote_url` in `tools/git-remote-gas`) parse the URL path and route requests to:
+Both the Rust server (`parse_git_path` in `crates/git-http/src/routing.rs`) and the client helper (`parse_gas_remote_url` in `tools/git-remote-gas`) parse the URL path and route requests to:
 
 | Method and path (after `/exec`) | Purpose |
 | :--- | :--- |
@@ -105,7 +105,7 @@ The server also caches the following in `CacheService`; the relevant keys are in
 
 For large repositories, `git-remote-gas` splits the push into packs of a few MB each. It advances the branch along first-parent checkpoints, so an interrupted push resumes where it left off when re-run.
 
-### 1.5 Clone / Fetch Processing (`src/upload_pack.rs`)
+### 1.5 Clone / Fetch Processing (`crates/git-http/src/upload_pack.rs`)
 
 `git-upload-pack` mirrors `git upload-pack --stateless-rpc`. It lives in a standalone, GAS-independent module tested against real `git`. Each HTTP request is one negotiation round, and only a request containing `done` gets a pack.
 
@@ -133,7 +133,7 @@ What the client already has is derived from the ancestry of the common commits, 
   - **Browser-side cache**: commit lists and diffs are stored in IndexedDB (falling back to CacheStorage, then localStorage), so repeat views make no server request. Cache keys include the HEAD commit, so data is refetched after a push.
 - The Web UI HTML (`dist/index.html`) is **not** embedded into the Wasm binary. `clasp push` uploads it as the GAS HTML file `index`, and the server reads it at runtime with `HtmlService.createHtmlOutputFromFile("index")`, then injects the initial-state JSON.
 
-### 1.7 Role of `gitoxide` in `src/git_server.rs`
+### 1.7 Role of `gitoxide` in the server (`crates/git-storage`, `crates/git-http`)
 
 | Crate | Usage in GAS Git Server |
 | :--- | :--- |

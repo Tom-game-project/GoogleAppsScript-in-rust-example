@@ -30,7 +30,7 @@ use gix_object::{Kind as ObjectKind, ObjectRef};
 use gix_packetline::{Channel, blocking_io::encode as pkt_encode};
 use gix_zlib::{Compression, stream::deflate};
 
-use crate::git_server::GitObjectReader;
+use gas_git_storage::GitObjectReader;
 
 /// Hash maps/sets with a fixed, seed-free hasher. std's default `RandomState` asks the host for a
 /// random seed (`wasi:random/insecure-seed`) on first use; keys here are object ids and paths that
@@ -530,7 +530,7 @@ fn push_delta_copy(out: &mut Vec<u8>, mut offset: usize, mut len: usize) {
 }
 
 /// Create a git delta that rebuilds `target` from `base` (format understood by `git index-pack` and
-/// [`crate::git_server`]'s `apply_git_delta`). Returns `None` if the delta would exceed `max_len` bytes.
+/// `crate::smart_http::apply_git_delta`). Returns `None` if the delta would exceed `max_len` bytes.
 pub fn create_delta(base: &[u8], target: &[u8], max_len: usize) -> Option<Vec<u8>> {
     const BLOCK: usize = 16;
     if base.len() < BLOCK || target.len() < BLOCK || base.len() > u32::MAX as usize {
@@ -866,7 +866,7 @@ fn join_path(prefix: &str, name: &str) -> String {
 /// Capabilities advertised for `git-upload-pack`; every one of them is implemented in this module.
 pub const UPLOAD_PACK_CAPABILITIES: &str =
     "multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow no-progress include-tag allow-tip-sha1-in-want allow-reachable-sha1-in-want";
-/// Capabilities advertised for `git-receive-pack` (implemented in `git_server::handle_receive_pack`).
+/// Capabilities advertised for `git-receive-pack` (implemented in `crate::smart_http::handle_receive_pack`).
 pub const RECEIVE_PACK_CAPABILITIES: &str = "report-status delete-refs side-band-64k quiet atomic ofs-delta";
 const AGENT: &str = "agent=gitoxide-gas/0.3.0";
 

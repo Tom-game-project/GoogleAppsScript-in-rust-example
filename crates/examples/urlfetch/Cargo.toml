@@ -1,0 +1,13 @@
+[package]
+name = "gas-example-urlfetch"
+description = "GAS API sample: urlfetch-examples"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# World this crate implements (checked by tools/check_wit_worlds.mjs).
+[package.metadata.gas]
+world = "urlfetch-examples-command"
+
+[dependencies]
+wit-bindgen.workspace = true

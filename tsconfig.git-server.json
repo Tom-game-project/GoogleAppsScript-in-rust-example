@@ -1,0 +1,12 @@
+// Type check for the Git-server-only build (make EXAMPLES=0): examples.ts is excluded because the
+// component built from the `git-server` world has no example exports.
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "./main.ts",
+    "./textencoderdecoder.ts",
+    "./js/**/*.ts",
+    "./target/jco/**/*.ts",
+    "./target/jco/**/*.js"
+  ]
+}

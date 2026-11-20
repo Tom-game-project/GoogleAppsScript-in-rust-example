@@ -16,7 +16,7 @@ Rust (`wasm32-wasip2` WebAssembly Component) を Google Apps Script (GAS) の V8
 ### 処理の流れ
 
 ```text
-git ──(gas:: remote helper)──► tools/git-remote-gas ──HTTPS──► GAS doGet/doPost (main.ts)
+git ──(gas:: remote helper)──► tools/git-remote-gas ──HTTPS──► GAS doGet/doPost (main.ts → httpHandler)
                                                                    │ JSON.stringify(e)
                                                                    ▼
                                        target/jco/*.js (jco 生成グルー) ──► Rust Wasm Component
@@ -99,6 +99,53 @@ Web アプリは `appsscript.json` で `"access": "MYSELF"` としているた�
 3. **コンパイラ最適化とリリースプロファイル (`Cargo.toml`, `Makefile`)**:
    - `Makefile` のデフォルトビルドを `BUILD ?= release` に設定。
    - `Cargo.toml` に `[profile.release]`（`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`）を追加し、Wasm バイナリサイズを削減して GAS V8 ランタイム上でのロード・実行速度を最大化しました。
+
+---
+
+## WIT world 構成 (`wit/`) と依存の強制
+
+world は **コマンド／サービス単位** に分かれています。各 world はそのサービスが実際に使う GAS / WASI の機能だけを `import` し、そのサービスの関数だけを `export` します。`wit/deps/` のパッケージは「使える部品の一覧」で、どこかの world が import したものだけがコンポーネントの import になります。
+
+**1 つの world = 1 つの Rust クレート**です（`crates/`）。各クレートの `[package.metadata.gas] world` が実装する world を表します。
+
+| world | export (interface) | import (ホスト機能) | 用途 / GAS グローバル関数 | クレート |
+| :--- | :--- | :--- | :--- | :--- |
+| `git-storage` | なし | Drive, Properties, Cache, Logger, `wasi:clocks/system-clock` | Git ストレージ層 (`GasGitStore`) | `crates/git-storage` |
+| `git-repo-query` | なし | git-storage + ScriptApp | 一覧・作成・コミット一覧・差分の JSON、`/exec` URL | `crates/git-repo-query` |
+| `git-http-service` | `http-handler` (`do-get`, `do-post`) | git-repo-query + ContentService, HtmlService, LockService | `doGet` / `doPost` (Git Smart HTTP, Web UI, コミットブラウザ, `?action=` API) | `crates/git-http` |
+| `git-repo-api-service` | `repo-api` (`list-repos`, `create-repo`, `get-commits`, `get-commit-detail`) | git-repo-query のみ | `git_list_repos` などの `google.script.run` API | `crates/git-repo-api` |
+| `git-admin-command` | `repo-admin` (`init-repo`) | git-storage のみ | `git_init_repo` | `crates/git-admin` |
+| `*-examples-command` (8 個) | `basic-examples`, `drive-examples`, … | それぞれのサンプルが使う 1〜2 サービスのみ | `aaa`, `spreadsheet_example`, … | `crates/examples/*` |
+| `git-server` / `examples` / **`gas-app`** | 上の和 | 上の和 | **`gas-app` が既定でデプロイする world** | ルートクレート（ロジックなし、リンクするだけ） |
+
+### 宣言していない機能を使うとビルドが失敗する仕組み
+
+| 抜け道 | 検出するもの | 結果 |
+| :--- | :--- | :--- |
+| world に無い interface を呼ぶ（例: admin から HtmlService） | **rustc**: クレートには自分の world のバインディング（`crate::wit`）しか生成されないため、パスが存在しない | `cannot find gas in wit` でコンパイルエラー |
+| より広い world のクレートに依存して呼ぶ（例: admin → repo-query → ScriptApp） | **`tools/wit-world-check`**: 各クレートを単独のコンポーネントとしてリンクし、実際の import / export を world の宣言と照合 | `imports gas:script-app/... which world git-admin-command does not declare` |
+| 手書きの `extern` で import を宣言する | **rustc**: 全クレートが `#![deny(unsafe_code)]`（`unsafe` はバインディング生成と `export!` のモジュールだけ）。`allow` で回避しても単独リンク時に `wasm-component-ld` が失敗し、そこを通っても wit-world-check が検出 | コンパイル / リンクエラー |
+| `std` 経由でホスト機能を使う（`std::env::var`, `Instant::now`, `println!`, 乱数シードの `HashMap::new`, `std::fs` …） | **clippy** (`clippy.toml` の `disallowed-methods/types/macros` を deny)。これらが使う WASI 0.2 import は std ランタイムが常にリンクするため、import の照合では区別できない | clippy エラー |
+| export の取り違え・追加 | wit-world-check（export も world の宣言と照合） | エラー |
+
+- 検査は `make`（`build-pack`）と `make check` の一部として毎回実行され（`make check-worlds` で単独実行）、違反があると push まで進みません。検査用のビルドは `target/world-check`（LTO なしの `world-check` プロファイル）で行うので、本番ビルドや jco / webpack と並列に走ります。
+- 例外はコードに明示します。現在の例外は `wasi_showcase_example`（std の stdout/stderr が GAS で動くことを示すサンプル）の `#[expect(clippy::disallowed_macros)]` のみです。
+- 依存の強制に合わせて、`get_env_or_script_property` の `std::env::var` を削除しました。GAS ではこの値がスクリプトプロパティそのもの（JS 側が呼び出しごとに全プロパティを取得していた）なので、`PropertiesService` の参照を重複させていただけでした。
+- 上位の層は、下位の層のバインディングを `with` で共有します（`GasFolder` などの型がクレート間で同一になり、グルーコードも重複しません）。
+
+### その他
+
+- **ビルドする world の選択**: Cargo feature `examples`（既定で有効）で `gas-app`、`--no-default-features` で `git-server`（サンプルのクレートをリンクしない）になります。`make EXAMPLES=0` は Rust・jco・webpack（`examples.ts` を除外）・型検査（`tsconfig.git-server.json`）・world 検査をすべて Git サーバーのみの構成に切り替えます。`BUILD` / `EXAMPLES` の値は `target/.build-config` に記録され、変わったときだけ再ビルドされます。
+- **JS 側**: jco は export interface ごとに名前空間を出力します（`httpHandler.doGet`, `repoApi.listRepos`, `basicExamples.scream` …）。`main.ts` が Git サーバーの、`examples.ts` がサンプルの GAS グローバル関数を登録します。
+- **依存の削減**: 以前の `my-world` は MailApp / GmailApp / CalendarApp / DocumentApp / Session / `gas:math` / `wasi:logging` / `wasi:random/insecure` / `wasi:cli/exit`・`terminal-*`（0.3.2）も import していましたが、どのコードも使っていなかったため、どの world にも含めていません（パッケージと `js/` のホスト実装は残してあるので、必要になった world に `import` を 1 行足せば使えます）。
+- **新しい機能を足すとき**: interface と world を `wit/` に作り、必要なホスト機能だけを import します。次にその world を実装するクレートを `crates/` に作り、`[package.metadata.gas] world` を書きます。最後に、ルートクレートに依存を追加し、`gas-app`（または `git-server`）に `include` します。
+
+| 構成 | Wasm コア | `dist/main.js` | 主な import |
+| :--- | ---: | ---: | :--- |
+| `make`（`gas-app`） | 784 KB | 1,559 KB | Git サーバー + サンプル (Spreadsheet, UrlFetch, Utilities, example-resource, WASI 乱数・タイムゾーン・環境変数) |
+| `make EXAMPLES=0`（`git-server`） | 741 KB | 1,366 KB (-12%) | Drive, Properties, Cache, Logger, ContentService, HtmlService, ScriptApp, LockService, `wasi:clocks/system-clock` |
+
+（クレート分割前と比べると、クレート境界でインライン化の位置が変わるため約 0.8% 大きくなっています。`wasi:io` / `wasi:cli/std*` / `monotonic-clock` などの WASI 0.2 import は Rust 標準ライブラリのランタイムが wasm32-wasip2 で常に追加するもので、world には書きません。）
 
 ---
 

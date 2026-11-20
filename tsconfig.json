@@ -17,6 +17,7 @@
   },
   "include": [
     "./main.ts",
+    "./examples.ts",
     "./textencoderdecoder.ts",
     "./js/**/*.ts",
     "./target/jco/**/*.ts",

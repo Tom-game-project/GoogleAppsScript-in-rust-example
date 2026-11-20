@@ -6,13 +6,62 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 
+# The deployed component (world `gas-app`). It contains no logic: it links the service crates below, each of
+# which implements one WIT world, and the component's imports / exports are the union of theirs.
 [dependencies]
-wit-bindgen = { version = "0.62.0", default-features = false , features = ["realloc", "macros"] }
+gas-git-http.workspace = true
+gas-git-repo-api.workspace = true
+gas-git-admin.workspace = true
+gas-example-basic = { workspace = true, optional = true }
+gas-example-resource = { workspace = true, optional = true }
+gas-example-drive = { workspace = true, optional = true }
+gas-example-spreadsheet = { workspace = true, optional = true }
+gas-example-urlfetch = { workspace = true, optional = true }
+gas-example-utilities = { workspace = true, optional = true }
+gas-example-html = { workspace = true, optional = true }
+gas-example-wasi = { workspace = true, optional = true }
 
+[features]
+# GAS API samples (wit/examples.wit). Without it the component is the `git-server` world: Git server only.
+default = ["examples"]
+examples = [
+    "dep:gas-example-basic",
+    "dep:gas-example-resource",
+    "dep:gas-example-drive",
+    "dep:gas-example-spreadsheet",
+    "dep:gas-example-urlfetch",
+    "dep:gas-example-utilities",
+    "dep:gas-example-html",
+    "dep:gas-example-wasi",
+]
+
+# One crate per WIT world (see docs/ARCHITECTURE.md "WIT world 構成"). A crate only has bindings for its own
+# world, so calling a host service the world does not import is a compile error; tools/check_wit_worlds.mjs
+# additionally links every crate on its own and rejects any import / export outside its world.
+[workspace]
+resolver = "3"
+members = [
+    "crates/git-storage",
+    "crates/git-repo-query",
+    "crates/git-http",
+    "crates/git-repo-api",
+    "crates/git-admin",
+    "crates/examples/basic",
+    "crates/examples/resource",
+    "crates/examples/drive",
+    "crates/examples/spreadsheet",
+    "crates/examples/urlfetch",
+    "crates/examples/utilities",
+    "crates/examples/html",
+    "crates/examples/wasi",
+    "tools/wit-world-check",
+]
+
+[workspace.dependencies]
+wit-bindgen = { version = "0.62.0", default-features = false, features = ["realloc", "macros"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
-
 # gitoxide crates via Cargo (crates.io)
 gix-hash = "0.22"
 gix-object = "0.56"
@@ -20,39 +69,19 @@ gix-packetline = { version = "0.21", default-features = false, features = ["bloc
 gix-zlib = "0.1"
 gix-validate = "0.11"
 
-[package.metadata.component]
-package = "component:google-apps-script"
-
-[package.metadata.component.target]
-path = "wit"
-world = "gas"
-
-[package.metadata.component.target.dependencies]
-"gas:logger" = { path = "wit/deps/google-apps-script-logger-0.1.0-alpha" }
-"gas:property" = { path = "wit/deps/google-apps-script-property-0.1.0-alpha" }
-"gas:content-service" = { path = "wit/deps/google-apps-script-contentservice-0.1.0-alpha" }
-"gas:drive-app" = { path = "wit/deps/google-apps-script-driveapp-0.1.0-alpha" }
-"gas:spreadsheet-app" = { path = "wit/deps/google-apps-script-spreadsheetapp-0.1.0-alpha" }
-"gas:urlfetchapp" = { path = "wit/deps/google-apps-script-urlfetchapp-0.1.0-alpha" }
-"gas:utilities" = { path = "wit/deps/google-apps-script-utilities-0.1.0-alpha" }
-"gas:html-service" = { path = "wit/deps/google-apps-script-htmlservice-0.1.0-alpha" }
-"gas:cache-service" = { path = "wit/deps/google-apps-script-cacheservice-0.1.0-alpha" }
-"gas:lock-service" = { path = "wit/deps/google-apps-script-lockservice-0.1.0-alpha" }
-"gas:session" = { path = "wit/deps/google-apps-script-session-0.1.0-alpha" }
-"gas:mail-app" = { path = "wit/deps/google-apps-script-mailapp-0.1.0-alpha" }
-"gas:gmail-app" = { path = "wit/deps/google-apps-script-gmailapp-0.1.0-alpha" }
-"gas:calendar-app" = { path = "wit/deps/google-apps-script-calendarapp-0.1.0-alpha" }
-"gas:document-app" = { path = "wit/deps/google-apps-script-documentapp-0.1.0-alpha" }
-"gas:script-app" = { path = "wit/deps/google-apps-script-scriptapp-0.1.0-alpha" }
-"example:math" = { path = "wit/deps/math-0.1.0-alpha" }
-"example:resouceex" = { path = "wit/deps/resource-example" }
-"wasi:logging" = { path = "wit/deps/wasi-logging-0.1.0-draft" }
-"wasi:random" = { path = "wit/deps/wasi-random" }
-"wasi:clocks" = { path = "wit/deps/wasi-clocks" }
-"wasi:cli" = { path = "wit/deps/wasi-cli" }
-"wasi:filesystem" = { path = "wit/deps/wasi-filesystem" }
-"wasi:http" = { path = "wit/deps/wasi-http" }
-"wasi:sockets" = { path = "wit/deps/wasi-sockets" }
+gas-git-storage = { path = "crates/git-storage" }
+gas-git-repo-query = { path = "crates/git-repo-query" }
+gas-git-http = { path = "crates/git-http" }
+gas-git-repo-api = { path = "crates/git-repo-api" }
+gas-git-admin = { path = "crates/git-admin" }
+gas-example-basic = { path = "crates/examples/basic" }
+gas-example-resource = { path = "crates/examples/resource" }
+gas-example-drive = { path = "crates/examples/drive" }
+gas-example-spreadsheet = { path = "crates/examples/spreadsheet" }
+gas-example-urlfetch = { path = "crates/examples/urlfetch" }
+gas-example-utilities = { path = "crates/examples/utilities" }
+gas-example-html = { path = "crates/examples/html" }
+gas-example-wasi = { path = "crates/examples/wasi" }
 
 # Optimized compiler profiles for Google Apps Script V8 runtime:
 # `opt-level = "s"` with fat LTO and symbol stripping minimizes `.wasm` binary size,
@@ -63,6 +92,11 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Used by `make check-worlds` to link every world crate on its own (separate target dir, no LTO).
+[profile.world-check]
+inherits = "dev"
+debug = false
 
 [profile.dev]
 opt-level = "s"

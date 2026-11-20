@@ -55,7 +55,7 @@ def encode_uri_segment(seg: str) -> str:
 
 def parse_git_path(raw_path: str) -> Tuple[str, Optional[str]]:
     """
-    Mirrors `parse_git_path` in `src/git_server.rs`:
+    Mirrors `parse_git_path` in `crates/git-http/src/routing.rs`:
       - `/` -> ("web_root", None)
       - `/<project_name>.git` -> ("web_repo", project_name)
       - `/<project_name>.git/info/refs` -> ("info_refs", project_name)
@@ -132,7 +132,7 @@ def parse_commit_browser_route(
 
 class SimulatedDriveGitStore:
     """
-    Mirrors `GasGitStore` in `src/git_server.rs` backed by a Google Drive folder (`GIT_DRIVE_FOLDER_ID`).
+    Mirrors `GasGitStore` in `crates/git-storage/src/store.rs` backed by a Google Drive folder (`GIT_DRIVE_FOLDER_ID`).
     Stores each repository in `<drive_root>/<project_name>.git/` with:
       - `HEAD` (`ref: refs/heads/main\\n`)
       - `refs.json` (`{}`)
@@ -933,7 +933,7 @@ class GasWebAppMockServer:
         custom_per_page: Optional[int] = None,
     ) -> Tuple[int, str, bytes, Optional[str], Optional[str]]:
         """
-        Mirrors `resolve_commit_browser_request` in `src/git_server.rs`.
+        Mirrors `resolve_commit_browser_request` in `crates/git-http/src/commit_browser.rs`.
         Returns `(http_status, content_type, body_bytes, redirect_location, download_filename)`.
         """
         effective_page_size = max(1, page_size)
@@ -2012,7 +2012,10 @@ def run_e2e_tests() -> None:
 
             # 18. Verify GAS V8 Fast Base64/Wasm Loader (`textencoderdecoder.ts` + `optimize_jco_gas.mjs`) and `CacheService` optimizations
             repo_root = Path(__file__).resolve().parent.parent
-            rs_src = (repo_root / "src" / "git_server.rs").read_text(encoding="utf-8")
+            # The server is split into one crate per WIT world (crates/); search all of it.
+            rs_src = "\n".join(
+                f.read_text(encoding="utf-8") for f in sorted((repo_root / "crates").rglob("*.rs"))
+            )
             assert "gas_cache_service::get_script_cache()" in rs_src
             assert "prefetch_objects" in rs_src
             assert "direct_exact_commit" in rs_src

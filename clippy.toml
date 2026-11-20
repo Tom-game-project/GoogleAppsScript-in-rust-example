@@ -1,0 +1,62 @@
+# Host capabilities must be reached through the crate's WIT world, never through `std`.
+#
+# On wasm32-wasip2, `std` talks to the host through WASI 0.2 imports that its runtime links into every
+# component anyway (environment, clocks, stdio, ...), so tools/wit-world-check cannot tell a use of
+# `std::env::var` or `Instant::now` apart from the runtime's own. These lints make such uses a build error
+# instead (`make check-worlds` runs clippy with them denied). Use the interface from the crate's world:
+# script properties via `gas:property`, time via `wasi:clocks/system-clock`, logging via `gas:logger`, ...
+
+disallowed-methods = [
+    # Environment variables (on GAS: every script property, fetched by the JS host on each call).
+    { path = "std::env::var", reason = "use gas:property (PropertiesService) from the crate's world" },
+    { path = "std::env::var_os", reason = "use gas:property (PropertiesService) from the crate's world" },
+    { path = "std::env::vars", reason = "use gas:property (PropertiesService) from the crate's world" },
+    { path = "std::env::vars_os", reason = "use gas:property (PropertiesService) from the crate's world" },
+    { path = "std::env::args", reason = "GAS has no command line" },
+    { path = "std::env::args_os", reason = "GAS has no command line" },
+    { path = "std::env::current_dir", reason = "GAS has no filesystem" },
+    { path = "std::env::temp_dir", reason = "GAS has no filesystem" },
+    { path = "std::env::home_dir", reason = "GAS has no filesystem" },
+    # Clocks.
+    { path = "std::time::Instant::now", reason = "declare wasi:clocks/monotonic-clock in the world instead" },
+    { path = "std::time::SystemTime::now", reason = "use wasi:clocks/system-clock from the crate's world" },
+    { path = "std::thread::sleep", reason = "GAS is single-threaded; use Utilities.sleep through a world import" },
+    { path = "std::thread::spawn", reason = "GAS is single-threaded" },
+    # Process / stdin.
+    { path = "std::process::exit", reason = "return an error to the caller instead" },
+    { path = "std::io::stdin", reason = "GAS has no stdin" },
+    # Seeded hashing: RandomState imports wasi:random/insecure-seed, which the GAS host does not provide.
+    { path = "std::collections::HashMap::new", reason = "use a fixed-seed hasher (BuildHasherDefault)" },
+    { path = "std::collections::HashMap::with_capacity", reason = "use a fixed-seed hasher (BuildHasherDefault)" },
+    { path = "std::collections::HashSet::new", reason = "use a fixed-seed hasher (BuildHasherDefault)" },
+    { path = "std::collections::HashSet::with_capacity", reason = "use a fixed-seed hasher (BuildHasherDefault)" },
+    # Filesystem (wasi:filesystem is not part of any world).
+    { path = "std::fs::read", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::read_to_string", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::write", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::read_dir", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::create_dir_all", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::remove_file", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::metadata", reason = "GAS has no filesystem; use gas:drive-app" },
+]
+
+disallowed-types = [
+    { path = "std::collections::hash_map::RandomState", reason = "imports wasi:random/insecure-seed" },
+    { path = "std::time::Instant", reason = "declare wasi:clocks/monotonic-clock in the world instead" },
+    { path = "std::time::SystemTime", reason = "use wasi:clocks/system-clock from the crate's world" },
+    { path = "std::fs::File", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::fs::OpenOptions", reason = "GAS has no filesystem; use gas:drive-app" },
+    { path = "std::net::TcpStream", reason = "use gas:urlfetchapp from the crate's world" },
+    { path = "std::net::TcpListener", reason = "GAS cannot listen on sockets" },
+    { path = "std::net::UdpSocket", reason = "GAS has no sockets" },
+    { path = "std::process::Command", reason = "GAS cannot spawn processes" },
+]
+
+disallowed-macros = [
+    # stdout / stderr: log through gas:logger so the dependency is declared in the world.
+    { path = "std::println", reason = "use gas:logger from the crate's world" },
+    { path = "std::print", reason = "use gas:logger from the crate's world" },
+    { path = "std::eprintln", reason = "use gas:logger from the crate's world" },
+    { path = "std::eprint", reason = "use gas:logger from the crate's world" },
+    { path = "std::dbg", reason = "use gas:logger from the crate's world" },
+]

@@ -17,7 +17,7 @@ git push -u origin main
 
 | ツール | 用途 | 備考 |
 | :--- | :--- | :--- |
-| Rust (stable) + `wasm32-wasip2` ターゲット | サーバー本体のビルド | `make setup` でターゲットを追加 |
+| Rust (stable) + `wasm32-wasip2` ターゲット + clippy | サーバー本体のビルドと依存の検査 | `make setup` でターゲットと clippy を追加 |
 | Node.js + pnpm | jco / webpack / clasp | `make setup` で依存をインストール |
 | Gleam | Web UI のビルド | 無い場合は同梱のフォールバックでバンドル |
 | Python 3 + git | クライアント (`git-remote-gas`) | push / clone する PC に必要 |
@@ -28,7 +28,7 @@ git push -u origin main
 ### 2.1 依存関係のインストール
 
 ```bash
-make setup                 # rustup target add wasm32-wasip2 && pnpm install --frozen-lockfile
+make setup                 # rustup target add wasm32-wasip2 / component add clippy && pnpm install --frozen-lockfile
 pnpm exec clasp login      # GAS へ push するための Google ログイン
 ```
 
@@ -140,10 +140,12 @@ GAS のメモリやタイムアウトのエラーが出る場合は、チャン�
 | :--- | :--- |
 | `make` / `make build-pack` | すべてビルド（変更があった部分だけ。並列実行） |
 | `make push` | ビルドして `clasp push` |
-| `make check` | Rust のユニットテストと TypeScript の型検査 |
+| `make check` | Rust のテスト、TypeScript の型検査、WIT world の境界検査 |
+| `make check-worlds` | 各クレートが自分の WIT world で宣言した機能だけを使っているかの検査（`make` でも毎回実行） |
 | `make test-git-e2e` | ローカルの模擬サーバーで `git-remote-gas` の E2E テスト |
 | `make build-ui` / `make build-wasm` / `make typecheck` | 個別ビルド |
 | `make BUILD=debug ...` | Rust を非最適化でビルド（開発時の高速反復用） |
+| `make EXAMPLES=0 ...` | GAS API のサンプル関数（`aaa`, `spreadsheet_example` など）を含めず、Git サーバーだけをビルド（`dist/main.js` が約 12% 小さくなり、Spreadsheet / UrlFetch などの権限も不要） |
 | `make clean` / `make rebuild` / `make rebuild-push` | 成果物の削除 / クリーンビルド / クリーンビルドして push |
 | `make install-git-remote-gas` | クライアントを `~/.local/bin` にインストール |
 

@@ -1,0 +1,13 @@
+[package]
+name = "gas-example-resource"
+description = "GAS API sample: resource-examples"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# World this crate implements (checked by tools/check_wit_worlds.mjs).
+[package.metadata.gas]
+world = "resource-examples-command"
+
+[dependencies]
+wit-bindgen.workspace = true

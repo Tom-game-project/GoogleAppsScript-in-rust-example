@@ -1,0 +1,97 @@
+package component:gas-git-server@0.1.0;
+
+// ---------------------------------------------------------------------------
+// Export interfaces (サービスの境界)
+// ---------------------------------------------------------------------------
+
+/// Web アプリの入口 (GAS の doGet / doPost)。
+/// Git Smart HTTP (info/refs, git-upload-pack, git-receive-pack)、Web UI の HTML、
+/// コミットブラウザ、`?action=` の JSON API をすべてここで受ける。
+interface http-handler {
+	use gas:content-service/gas-text-output@0.1.0-alpha.{gas-text-output};
+	use gas:html-service/gas-html-output@0.1.0-alpha.{gas-html-output};
+
+	variant web-response {
+		text(gas-text-output),
+		html(gas-html-output),
+	}
+
+	/// `event-json` は GAS の doGet イベントを JSON.stringify したもの。
+	do-get: func(event-json: string) -> web-response;
+	/// `event-json` は GAS の doPost イベントを JSON.stringify したもの。
+	do-post: func(event-json: string) -> gas-text-output;
+}
+
+/// Web UI が `google.script.run` で呼ぶ API。戻り値はすべて JSON 文字列。
+interface repo-api {
+	list-repos: func() -> string;
+	create-repo: func(repo: string, description: option<string>) -> string;
+	get-commits: func(repo: string) -> string;
+	get-commit-detail: func(repo: string, commit-oid: string) -> string;
+}
+
+/// GAS エディタから手動で実行する管理コマンド。
+interface repo-admin {
+	/// 空のリポジトリを作成し、結果のメッセージを返す (ログにも出力)。
+	init-repo: func(repo: option<string>) -> string;
+}
+
+// ---------------------------------------------------------------------------
+// Worlds
+// ---------------------------------------------------------------------------
+
+/// Git ストレージ層 (GasGitStore) が必要とするホスト機能。export は持たず、各サービスが include する。
+///   Drive         … リポジトリ (bundle / refs / meta) の保存先
+///   Properties    … GIT_DRIVE_FOLDER_ID などの設定
+///   Cache         … オブジェクト・コミット一覧のキャッシュ
+///   Logger        … リポジトリ作成のログ
+///   system-clock  … コミット一覧の初回走査の時間制限
+world git-storage {
+	import wasi:clocks/system-clock@0.3.2;
+	import gas:logger/logger@0.1.0-alpha;
+	import gas:property/properties-service@0.1.0-alpha;
+	import gas:drive-app/gas-drive-app@0.1.0-alpha;
+	import gas:cache-service/gas-cache-service@0.1.0-alpha;
+}
+
+/// リポジトリ情報の参照層 (一覧・作成・コミット一覧・差分の JSON)。export は持たず、
+/// HTTP サービスと Web UI API サービスが共通で include する。
+///   ScriptApp … 一覧に表示する /exec URL
+world git-repo-query {
+	include git-storage;
+	import gas:script-app/gas-script-app@0.1.0-alpha;
+}
+
+/// doGet / doPost サービス。
+///   ContentService … テキスト / JSON / Git プロトコルの応答
+///   HtmlService    … Web UI (`index` ファイル) とコミットブラウザの HTML
+///   LockService    … push (receive-pack) の排他
+world git-http-service {
+	include git-repo-query;
+	import gas:content-service/gas-content-service@0.1.0-alpha;
+	import gas:html-service/gas-html-service@0.1.0-alpha;
+	import gas:lock-service/gas-lock-service@0.1.0-alpha;
+
+	export http-handler;
+}
+
+/// google.script.run の Web UI API サービス。参照層以外には依存しない。
+world git-repo-api-service {
+	include git-repo-query;
+
+	export repo-api;
+}
+
+/// 管理コマンド (`git_init_repo`)。ストレージ層以外には依存しない。
+world git-admin-command {
+	include git-storage;
+
+	export repo-admin;
+}
+
+/// Git サーバー全体 (サンプルなしでデプロイする場合の world)。
+world git-server {
+	include git-http-service;
+	include git-repo-api-service;
+	include git-admin-command;
+}

@@ -1,0 +1,118 @@
+package component:gas-git-server@0.1.0;
+
+// GAS API の使い方を示すサンプル (GAS エディタから実行するコマンド)。
+// 1 つの GAS サービスにつき 1 つの interface / world に分け、各 world はそのサービスだけを import する。
+
+/// ホスト機能をほぼ使わない最小のサンプル (Logger のみ)。
+interface basic-examples {
+	variant cell-value {
+		empty,
+		string-value(string),
+	}
+
+	scream: func(input: string) -> string;
+	say-hello: func(input: string);
+	helloworld-example: func();
+	variant-func00: func() -> cell-value;
+}
+
+world basic-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	export basic-examples;
+}
+
+/// WIT resource をホスト (JS) 側で実装する例。
+interface resource-examples {
+	resource-example: func();
+}
+
+world resource-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	import example:resouceex/example-resource;
+	export resource-examples;
+}
+
+/// PropertiesService + DriveApp: スクリプトプロパティ FILE_ID のファイルを読み書きする。
+interface drive-examples {
+	get-script-properties-example: func();
+}
+
+world drive-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	import gas:property/properties-service@0.1.0-alpha;
+	import gas:drive-app/gas-drive-app@0.1.0-alpha;
+	export drive-examples;
+}
+
+/// SpreadsheetApp: スクリプトプロパティ SPREADSHEET_ID のシートを読む。
+interface spreadsheet-examples {
+	spreadsheet-example: func();
+}
+
+world spreadsheet-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	import gas:property/properties-service@0.1.0-alpha;
+	import gas:spreadsheet-app/gas-spreadsheet-app@0.1.0-alpha;
+	export spreadsheet-examples;
+}
+
+/// UrlFetchApp: 外部 HTTP API を呼ぶ。
+interface urlfetch-examples {
+	http-request-test: func();
+}
+
+world urlfetch-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	import gas:urlfetchapp/gas-url-fetch-app@0.1.0-alpha;
+	export urlfetch-examples;
+}
+
+/// Utilities: UUID / Base64 / ダイジェスト。
+interface utilities-examples {
+	utilities-example: func();
+}
+
+world utilities-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	import gas:utilities/gas-utilities@0.1.0-alpha;
+	export utilities-examples;
+}
+
+/// HtmlService: HTML ページを返す。
+interface html-examples {
+	use gas:html-service/gas-html-output@0.1.0-alpha.{gas-html-output};
+
+	html-service-example: func() -> gas-html-output;
+}
+
+world html-examples-command {
+	import gas:html-service/gas-html-service@0.1.0-alpha;
+	export html-examples;
+}
+
+/// WASI (時計・タイムゾーン・乱数・環境変数) を GAS 上で使う例。
+interface wasi-examples {
+	wasi-showcase-example: func();
+}
+
+world wasi-examples-command {
+	import gas:logger/logger@0.1.0-alpha;
+	import wasi:clocks/system-clock@0.3.2;
+	import wasi:clocks/timezone@0.3.2;
+	import wasi:random/random@0.3.2;
+	import wasi:random/insecure-seed@0.3.2;
+	import wasi:cli/environment@0.3.2;
+	export wasi-examples;
+}
+
+/// サンプルすべて。
+world examples {
+	include basic-examples-command;
+	include resource-examples-command;
+	include drive-examples-command;
+	include spreadsheet-examples-command;
+	include urlfetch-examples-command;
+	include utilities-examples-command;
+	include html-examples-command;
+	include wasi-examples-command;
+}

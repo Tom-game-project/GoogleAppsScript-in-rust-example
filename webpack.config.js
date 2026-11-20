@@ -2,11 +2,17 @@ const path = require('path');
 const GasPlugin = require('gas-webpack-plugin');
 const webpack = require('webpack');
 
-module.exports = {
+// `--env examples=0` bundles only the Git server (component built from the `git-server` world, which has no
+// example exports); the default also bundles examples.ts (world `gas-app`). Set by the Makefile's EXAMPLES.
+module.exports = (env = {}) => ({
   mode: 'production',
   //mode: 'development',
   target: ['web', 'es2020'],
-  entry: ['./textencoderdecoder.ts', './main.ts'],
+  entry: [
+    './textencoderdecoder.ts',
+    './main.ts',
+    ...(String(env.examples ?? '1') === '0' ? [] : ['./examples.ts']),
+  ],
   devtool: false,
   // NOTE: `cache: { type: 'filesystem' }` is intentionally not used: gas-webpack-plugin's
   // GasDependency is not serializable, so webpack would skip caching those modules anyway.
@@ -70,4 +76,4 @@ module.exports = {
       resource.request = path.resolve(__dirname, 'js/wasi_stub.ts');
     }),
   ],
-};
+});
