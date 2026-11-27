@@ -14,6 +14,7 @@ use gix_zlib::Inflate;
 use gas_git_storage::*;
 
 use crate::wit::gas::lock_service::gas_lock_service;
+use gas_git_auth::{Access, RefChange};
 
 
 /// Handle `GET /<project_name>.git/info/refs?service=git-upload-pack` or `git-receive-pack`.
@@ -93,6 +94,69 @@ pub(crate) fn validate_ref_update(
     Ok(true)
 }
 
+/// Commits visited at most when deciding whether an update is a fast-forward (beyond that it counts as a force
+/// push, which only matters on protected branches).
+const MAX_ANCESTRY_WALK: usize = 50_000;
+
+/// Parents of a commit object (`None` if `oid` is not a stored commit).
+fn commit_parents(store: &mut GasGitStore, oid: &ObjectId) -> Option<Vec<ObjectId>> {
+    let (kind, body) = store.read_raw_object(oid).ok()??;
+    if kind != ObjectKind::Commit {
+        return None;
+    }
+    let mut parents = Vec::new();
+    for line in body.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(hex) = line.strip_prefix(b"parent ") {
+            parents.push(ObjectId::from_hex(hex).ok()?);
+        }
+    }
+    Some(parents)
+}
+
+/// Whether `ancestor` is reachable from `descendant` through parent links.
+pub(crate) fn is_ancestor(store: &mut GasGitStore, ancestor: &ObjectId, descendant: &ObjectId) -> bool {
+    let mut seen: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut queue = vec![*descendant];
+    while let Some(oid) = queue.pop() {
+        if oid == *ancestor {
+            return true;
+        }
+        if !seen.insert(oid) {
+            continue;
+        }
+        if seen.len() > MAX_ANCESTRY_WALK {
+            return false;
+        }
+        if let Some(parents) = commit_parents(store, &oid) {
+            queue.extend(parents);
+        }
+    }
+    false
+}
+
+/// Access check of one accepted ref update: fork namespaces, branch protection, and never deleting the branch
+/// `HEAD` points to.
+fn authorize_ref_update(store: &mut GasGitStore, access: &Access, repo: &str, cmd: &RefUpdateCommand) -> Result<(), String> {
+    let change = if cmd.old_oid.is_null() {
+        RefChange::Create
+    } else if cmd.new_oid.is_null() {
+        if store.head_symref().as_deref() == Some(cmd.ref_name.as_str()) {
+            return Err("refusing to delete the current branch (HEAD)".to_string());
+        }
+        RefChange::Delete
+    } else {
+        // The ancestry walk is only needed when a force push would be refused.
+        if access.check_ref_update(repo, &cmd.ref_name, RefChange::Force).is_ok() {
+            return Ok(());
+        }
+        if is_ancestor(store, &cmd.old_oid, &cmd.new_oid) { RefChange::FastForward } else { RefChange::Force }
+    };
+    access.check_ref_update(repo, &cmd.ref_name, change)
+}
+
 /// Maximum time to wait for the script-wide push lock before rejecting a concurrent push.
 pub(crate) const RECEIVE_PACK_LOCK_TIMEOUT_MS: i32 = 30_000;
 
@@ -122,7 +186,10 @@ impl Drop for ScriptLockGuard {
 }
 
 /// Handle `POST /<project_name>.git/git-receive-pack` (`git push`).
-pub fn handle_receive_pack(req_body: &[u8], project_name: &str) -> Result<Vec<u8>, String> {
+///
+/// `access` has already passed [`Access::check_write`]; every ref update is additionally checked against fork
+/// namespaces and branch protection, and refused ones are reported per ref (`ng <ref> <reason>`).
+pub fn handle_receive_pack(req_body: &[u8], project_name: &str, access: &Access) -> Result<Vec<u8>, String> {
     // Serialize pushes: without the lock two concurrent pushes could both pass the
     // compare-and-swap check below and silently overwrite each other's ref updates.
     let _lock = ScriptLockGuard::acquire(RECEIVE_PACK_LOCK_TIMEOUT_MS)?;
@@ -195,7 +262,11 @@ pub fn handle_receive_pack(req_body: &[u8], project_name: &str) -> Result<Vec<u8
     // null OID means "ref must not exist").
     let mut verdicts: Vec<Result<bool, String>> = Vec::with_capacity(commands.len());
     for cmd in &commands {
-        verdicts.push(validate_ref_update(&mut store, cmd, unpack_ok));
+        let verdict = match validate_ref_update(&mut store, cmd, unpack_ok) {
+            Ok(true) => authorize_ref_update(&mut store, access, project_name, cmd).map(|()| true),
+            other => other,
+        };
+        verdicts.push(verdict);
     }
     if atomic && verdicts.iter().any(|v| v.is_err()) {
         for v in verdicts.iter_mut() {

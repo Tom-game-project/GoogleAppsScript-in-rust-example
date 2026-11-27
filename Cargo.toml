@@ -12,6 +12,8 @@ crate-type = ["cdylib"]
 gas-git-http.workspace = true
 gas-git-repo-api.workspace = true
 gas-git-admin.workspace = true
+gas-git-login.workspace = true
+gas-git-access-admin.workspace = true
 gas-example-basic = { workspace = true, optional = true }
 gas-example-resource = { workspace = true, optional = true }
 gas-example-drive = { workspace = true, optional = true }
@@ -36,16 +38,19 @@ examples = [
 ]
 
 # One crate per WIT world (see docs/ARCHITECTURE.md "WIT world 構成"). A crate only has bindings for its own
-# world, so calling a host service the world does not import is a compile error; tools/check_wit_worlds.mjs
+# world, so calling a host service the world does not import is a compile error; tools/check_wit_worlds.sh
 # additionally links every crate on its own and rejects any import / export outside its world.
 [workspace]
 resolver = "3"
 members = [
     "crates/git-storage",
+    "crates/git-auth",
     "crates/git-repo-query",
     "crates/git-http",
     "crates/git-repo-api",
     "crates/git-admin",
+    "crates/git-login",
+    "crates/git-access-admin",
     "crates/examples/basic",
     "crates/examples/resource",
     "crates/examples/drive",
@@ -70,10 +75,13 @@ gix-zlib = "0.1"
 gix-validate = "0.11"
 
 gas-git-storage = { path = "crates/git-storage" }
+gas-git-auth = { path = "crates/git-auth" }
 gas-git-repo-query = { path = "crates/git-repo-query" }
 gas-git-http = { path = "crates/git-http" }
 gas-git-repo-api = { path = "crates/git-repo-api" }
 gas-git-admin = { path = "crates/git-admin" }
+gas-git-login = { path = "crates/git-login" }
+gas-git-access-admin = { path = "crates/git-access-admin" }
 gas-example-basic = { path = "crates/examples/basic" }
 gas-example-resource = { path = "crates/examples/resource" }
 gas-example-drive = { path = "crates/examples/drive" }

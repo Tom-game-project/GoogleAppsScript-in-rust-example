@@ -39,6 +39,34 @@ def pkt_band(channel: int, data: bytes) -> bytes:
     return pkt_line(bytes([channel]) + data)
 
 
+def commit_order_key(commits: List[Dict[str, object]]):
+    """
+    Newest first. Timestamps have 1-second resolution and the test commits within the same second, so ties
+    are broken by generation (distance from the root commit: a child always sorts before its parents),
+    then by oid.
+    """
+    by_oid = {str(c["oid"]): c for c in commits}
+    gen: Dict[str, int] = {}
+
+    def generation(oid: str) -> int:
+        stack = [oid]
+        while stack:
+            cur = stack[-1]
+            if cur in gen:
+                stack.pop()
+                continue
+            parents = [str(p) for p in by_oid.get(cur, {}).get("parents", []) if str(p) in by_oid]  # type: ignore[union-attr]
+            pending = [p for p in parents if p not in gen]
+            if pending:
+                stack.extend(pending)
+                continue
+            gen[cur] = 1 + max((gen[p] for p in parents), default=0)
+            stack.pop()
+        return gen[oid]
+
+    return lambda c: (-int(c["timestamp"]), -generation(str(c["oid"])), str(c["oid"]))
+
+
 def escape_html(text: str) -> str:
     return (
         text.replace("&", "&amp;")
@@ -352,7 +380,7 @@ class SimulatedDriveGitStore:
                 "refs": decorations.get(oid, []),
             })
 
-        commits.sort(key=lambda c: c["timestamp"], reverse=True)
+        commits.sort(key=commit_order_key(commits))
         return {
             "ok": True,
             "project_name": self.project_name,
@@ -1018,10 +1046,8 @@ class GasWebAppMockServer:
             return (404, "text/html; charset=utf-8", doc, None, None)
 
         c_res = store.get_commits()
-        all_commits: List[Dict[str, object]] = sorted(
-            c_res.get("commits", []),  # type: ignore[arg-type]
-            key=lambda c: (-int(c["timestamp"]), str(c["oid"])),
-        )
+        raw_commits: List[Dict[str, object]] = c_res.get("commits", [])  # type: ignore[assignment]
+        all_commits: List[Dict[str, object]] = sorted(raw_commits, key=commit_order_key(raw_commits))
 
         q = commit_ref.strip().lower()
         is_hex = bool(q) and len(q) <= 40 and all(ch in "0123456789abcdef" for ch in q)

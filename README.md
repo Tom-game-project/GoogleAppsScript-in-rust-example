@@ -65,6 +65,8 @@ make push      # ビルド (dist/main.js, dist/index.html, dist/appsscript.json)
 `https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec` を控えてください。
 （`appsscript.json` の設定により「実行ユーザー: 自分」「アクセス: 自分のみ」でデプロイされます。）
 
+> **ほかの人にも使ってもらう（公開する）とき**は、先に Web UI の「管理画面」で使う人の Gmail アドレスとリポジトリごとの権限（読み取り / 読み書き）を登録してから、アクセスを「Google アカウントを持つ全員」などに変更します。登録されていない人には何も見えず、push もできません。手順と仕組みは [docs/ACCESS_CONTROL.md](docs/ACCESS_CONTROL.md) を参照してください。
+
 > **コードを更新したとき**: `make push` の後、「デプロイを管理」から既存デプロイを **新しいバージョン** に更新しないと `/exec` には反映されません。
 
 > **注意**: `dist/index.html`（Web UI）は GAS の HTML ファイル `index` として push され、サーバーが実行時に読み込みます。`make push` 以外の方法でアップロードする場合も `index.html` を含めてください。
@@ -74,7 +76,8 @@ make push      # ビルド (dist/main.js, dist/index.html, dist/appsscript.json)
 ブラウザで `/exec` URL を開き、「新規リポジトリ作成」にプロジェクト名（英数字と `-` `_` `.`）を入力して作成します。
 空のリポジトリが作られます（初期コミットは作られません）。
 
-スクリプトから作る場合は GAS のグローバル関数 `git_init_repo('my-project')` も使えます。
+スクリプトから作る場合は GAS のグローバル関数 `git_init_repo('my-project')` も使えます（GAS エディタからオーナーが実行した場合のみ）。
+オーナー以外が作るには、管理画面でそのユーザーに「リポジトリを作成できる」を許可します。
 
 ## 5. ローカルから使う
 
@@ -101,7 +104,7 @@ URL は `gas::` + `/exec` URL + `/<project_name>.git` の形式です。`git pul
 
 ### 5.3 認証
 
-Web アプリは「自分のみ」アクセス可能なため、`git-remote-gas` は次の順に認証情報を試します。
+Web アプリは既定で「自分のみ」アクセス可能なため、`git-remote-gas` は Google の入口を通るために次の順に認証情報を試します。
 
 1. 環境変数 `GAS_GIT_TOKEN`（OAuth アクセストークン）/ `GAS_GIT_COOKIE`
 2. 匿名アクセス
@@ -111,12 +114,20 @@ Web アプリは「自分のみ」アクセス可能なため、`git-remote-gas`
 
 通常は `pnpm exec clasp login` 済みであれば追加設定は不要です。
 
+公開デプロイでオーナー以外が使う場合は、これとは別に、サーバーの権限を判定する **アクセストークン**（`gast_…`）を設定します。
+トークンは Web UI の「アカウント / トークン」画面で発行します（Gmail に届くログインコードでログイン）。
+
+```bash
+git config --global gas.accessToken gast_...    # または GAS_GIT_ACCESS_TOKEN / git config remote.<name>.gasAccessToken
+```
+
 ### 5.4 クライアントの環境変数
 
 | 変数 | 既定値 | 説明 |
 | :--- | :---: | :--- |
 | `GAS_GIT_TIMEOUT` | `300` | HTTP タイムアウト秒数。`0` 以下で無制限 |
-| `GAS_GIT_TOKEN` | なし | OAuth Bearer トークン（例: `gcloud auth print-access-token`） |
+| `GAS_GIT_ACCESS_TOKEN` | なし | サーバーのアクセストークン（`gast_…`）。`git config gas.accessToken` でも可 |
+| `GAS_GIT_TOKEN` | なし | Google の OAuth Bearer トークン（例: `gcloud auth print-access-token`） |
 | `GAS_GIT_COOKIE` | なし | Bearer トークンの代わりに使うブラウザ Cookie |
 | `GAS_GIT_CHUNK_OBJECTS` | `2500` | 1 回の push で送る最大オブジェクト数 |
 | `GAS_GIT_CHUNK_UNCOMPRESSED_MB` | `12` | 1 回の push の最大非圧縮サイズ (MB) |
@@ -129,7 +140,7 @@ GAS のメモリやタイムアウトのエラーが出る場合は、チャン�
 
 | URL (`/exec` 以降) | 内容 |
 | :--- | :--- |
-| `/` | Web UI（リポジトリ一覧・作成・コミットグラフ・差分） |
+| `/` | Web UI（リポジトリ一覧・作成・コミットグラフ・差分、ログイン、アカウント / トークン、管理画面） |
 | `/<project>.git` | コミット一覧（`?page=N`, `?per_page=N`） |
 | `/<project>.git/<commit>` | そのコミットのルートディレクトリ（コミットは短縮ハッシュでも可） |
 | `/<project>.git/<commit>/<path>` | ディレクトリ一覧、またはファイルの生データ（バイナリはダウンロード） |
@@ -143,6 +154,7 @@ GAS のメモリやタイムアウトのエラーが出る場合は、チャン�
 | `make check` | Rust のテスト、TypeScript の型検査、WIT world の境界検査 |
 | `make check-worlds` | 各クレートが自分の WIT world で宣言した機能だけを使っているかの検査（`make` でも毎回実行） |
 | `make test-git-e2e` | ローカルの模擬サーバーで `git-remote-gas` の E2E テスト |
+| `make test-access` | ビルドしたコンポーネントを Node で動かし、アクセス制御（権限・トークン・ログインコード・管理画面の規則・Web UI・ブランチ保護・fork・即時停止）を検査。ブランチ保護と fork は実際の `git push` で確認 |
 | `make build-ui` / `make build-wasm` / `make typecheck` | 個別ビルド |
 | `make BUILD=debug ...` | Rust を非最適化でビルド（開発時の高速反復用） |
 | `make EXAMPLES=0 ...` | GAS API のサンプル関数（`aaa`, `spreadsheet_example` など）を含めず、Git サーバーだけをビルド（`dist/main.js` が約 12% 小さくなり、Spreadsheet / UrlFetch などの権限も不要） |
@@ -161,9 +173,17 @@ GAS のメモリやタイムアウトのエラーが出る場合は、チャン�
 | `Another push is in progress` | 別の push の完了を待って再実行 |
 | `stale info` / `already exists` で push が拒否される | リモートが更新されています。`git pull`（または `git fetch`）してから再度 push |
 | ログイン画面が返る / 401・403 | `pnpm exec clasp login` をやり直すか `GAS_GIT_TOKEN` を設定 |
+| `was not found, or you do not have access` | リポジトリ名を確認し、アクセストークンを設定（`git config gas.accessToken`）。管理者に権限を付与してもらう |
+| `may not push ... (read-only access)` | 読み取り権限しかありません。管理者に「読み書き」を付与してもらう |
+| `you may only push to your fork` | `fork` 権限です。`git push origin HEAD:forks/<自分のメール>/<ブランチ>` に push する |
+| `protected branch (...)` | ブランチ保護で拒否されました。force push・削除をやめるか、管理者にルールを確認してもらう |
+| `read-only mode` | 管理者がサーバー全体を読み取り専用にしています |
+| `requires an access token for pushes` | サーバーがトークン必須の設定です。オーナーも `gas.accessToken` を設定 |
+| ログインコードのメールが届かない | 管理者に登録されたアドレスか確認（未登録でも同じ画面になります）。再送は 1 分後から |
 | タイムアウト・メモリ不足 | `GAS_GIT_TIMEOUT` を延ばす、`GAS_GIT_CHUNK_*` を小さくする |
 
 ## ドキュメント
 
+- [docs/ACCESS_CONTROL.md](docs/ACCESS_CONTROL.md) — 公開デプロイ・Gmail による権限管理・管理画面・トークン
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 内部構造・ビルドパイプライン・最適化・セキュリティ・WIT/WASI 対応表
 - [docs/GAS_GIT_SERVER_JA.md](docs/GAS_GIT_SERVER_JA.md) / [docs/GAS_GIT_SERVER_EN.md](docs/GAS_GIT_SERVER_EN.md) — プロトコル・ストレージの詳細

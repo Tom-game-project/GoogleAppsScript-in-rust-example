@@ -3,7 +3,7 @@
 /// world は「コマンド／サービス」単位で分けてあり、各 world は
 /// そのサービスが実際に使うホスト機能だけを import し、そのサービスの関数だけを export する。
 ///
-///   git.wit       … Git サーバー (git-storage / git-http-service / git-repo-api-service / git-admin-command / git-server)
+///   git.wit       … Git サーバー (git-storage / git-auth / git-http-service / git-repo-api-service / git-admin-command / git-login-service / git-access-admin-service / git-server)
 ///   examples.wit  … GAS API のサンプル (サービスごとに 1 world、まとめて examples)
 ///   world.wit     … デプロイ用に合成した world (gas-app)
 ///

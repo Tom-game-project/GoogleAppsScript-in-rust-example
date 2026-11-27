@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# World this crate implements (checked by tools/check_wit_worlds.mjs).
+# World this crate implements (checked by tools/check_wit_worlds.sh).
 [package.metadata.gas]
 world = "drive-examples-command"
 

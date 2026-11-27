@@ -29,7 +29,10 @@ pub(crate) fn sandboxed_html_output(html: String, title: &str) -> GasHtmlOutput 
 /// being embedded with `include_str!`: this keeps ~100 KB of HTML out of the Wasm binary (smaller Base64
 /// payload and faster `WebAssembly.Module` compilation on *every* GAS request), and UI edits no longer force
 /// a fat-LTO relink of the Rust crate.
-pub fn render_web_ui_html(selected_project: Option<String>) -> GasHtmlOutput {
+///
+/// The embedded initial state only lists what the caller may read (identified by the Google session: a page
+/// load carries no token). Users signed in with a login code or token get their list from `git_list_repos`.
+pub fn render_web_ui_html(access: &gas_git_auth::Access, selected_project: Option<String>) -> GasHtmlOutput {
     let template = gas_html_service::create_html_output_from_file(WEB_UI_HTML_FILE).get_content();
     if !template.contains("</head>") {
         let html = render_not_found_error_document(
@@ -40,7 +43,8 @@ pub fn render_web_ui_html(selected_project: Option<String>) -> GasHtmlOutput {
         );
         return sandboxed_html_output(html, "GAS Git Server");
     }
-    let initial_state_json = list_repos_json(selected_project).replace("</", "<\\/");
+    let state = visible_state(access, build_web_ui_state(selected_project, None));
+    let initial_state_json = state_json(&state).replace("</", "<\\/");
     let state_script = format!(
         "<script>window.__GAS_GIT_INITIAL_STATE__ = {};</script>\n</head>",
         initial_state_json

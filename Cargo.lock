@@ -14,8 +14,10 @@ dependencies = [
  "gas-example-urlfetch",
  "gas-example-utilities",
  "gas-example-wasi",
+ "gas-git-access-admin",
  "gas-git-admin",
  "gas-git-http",
+ "gas-git-login",
  "gas-git-repo-api",
 ]
 
@@ -237,10 +239,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "gas-git-access-admin"
+version = "0.1.0"
+dependencies = [
+ "gas-git-auth",
+ "gas-git-storage",
+ "serde",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "gas-git-admin"
 version = "0.1.0"
 dependencies = [
+ "gas-git-auth",
  "gas-git-storage",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "gas-git-auth"
+version = "0.1.0"
+dependencies = [
+ "gas-git-storage",
+ "serde",
+ "serde_json",
  "wit-bindgen",
 ]
 
@@ -249,6 +273,7 @@ name = "gas-git-http"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "gas-git-auth",
  "gas-git-repo-query",
  "gas-git-storage",
  "gix-hash",
@@ -262,10 +287,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "gas-git-login"
+version = "0.1.0"
+dependencies = [
+ "gas-git-auth",
+ "gas-git-storage",
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "gas-git-repo-api"
 version = "0.1.0"
 dependencies = [
+ "gas-git-auth",
  "gas-git-repo-query",
+ "gas-git-storage",
+ "serde_json",
  "wit-bindgen",
 ]
 

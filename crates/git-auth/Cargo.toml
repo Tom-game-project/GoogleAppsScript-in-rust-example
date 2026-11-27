@@ -1,0 +1,17 @@
+[package]
+name = "gas-git-auth"
+description = "Authentication (Google session / access tokens / Gmail login codes) and per-repository permissions"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# World this crate implements. tools/check_wit_worlds.sh links the crate on its own and fails the build if it
+# imports or exports anything this world does not declare.
+[package.metadata.gas]
+world = "git-auth"
+
+[dependencies]
+wit-bindgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+gas-git-storage.workspace = true

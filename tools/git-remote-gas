@@ -28,6 +28,10 @@ Key Features & Optimizations:
    - Automatically splits a chunk in half and retries if GAS reports a memory or payload limit error.
 5. Step-by-step authentication fallback (env token/cookie, anonymous, cached credentials,
    `~/.clasprc.json` OAuth auto-refresh, and interactive login prompt).
+6. Server access tokens (`gast_...`, issued on the Web UI's account / admin screen) identify you to the
+   server's access control (docs/ACCESS_CONTROL.md), sent as the `access_token` query parameter. Lookup order:
+   `GAS_GIT_ACCESS_TOKEN`, `git config remote.<name>.gasAccessToken`, `git config gas.accessToken`.
+   (The Google OAuth credentials above only get the request through Google's login wall.)
 """
 
 import base64
@@ -226,6 +230,11 @@ def normalize_gas_url(
     )
 
 
+def redact_url(url: str) -> str:
+    """`url` with the `access_token` query parameter masked (for messages and logs)."""
+    return re.sub(r"(access_token=)[^&#]*", r"\1***", url)
+
+
 def _host_matches(host: str, domain: str) -> bool:
     return host == domain or host.endswith("." + domain)
 
@@ -348,7 +357,7 @@ class KeepAliveHttpPool:
                 self._drop_conn(scheme, host, port)
                 raise
 
-        raise RuntimeError(f"Failed HTTP request to {url}")
+        raise RuntimeError(f"Failed HTTP request to {redact_url(url)}")
 
 
 class GasAuthManager:
@@ -455,7 +464,7 @@ class GasAuthManager:
         """
         log_err("============================================================")
         log_err("Google Apps Script Web App へのアクセス認証が必要です。")
-        log_err(f"対象 URL: {target_url}")
+        log_err(f"対象 URL: {redact_url(target_url)}")
         log_err("------------------------------------------------------------")
         log_err("【原因として考えられること】")
         log_err("  1. Webアプリのアクセス権限が「自分のみ」等になっており認証が必要")
@@ -486,9 +495,10 @@ class GasAuthManager:
                 return None
 
             if choice == "1":
-                tty_out.write(f"\nブラウザで {target_url} を開いています...\n")
+                tty_out.write(f"\nブラウザで {redact_url(target_url)} を開いています...\n")
                 tty_out.flush()
-                webbrowser.open(target_url)
+                # Never put the access token into the browser's history.
+                webbrowser.open(re.sub(r"[?&]access_token=[^&#]*", "", target_url))
                 tty_out.write(
                     "\n1. ブラウザでログイン・権限承認を行い、ページが表示されることを確認してください。\n"
                     "2. もしデプロイ設定が「全員 (Anyone)」であれば、そのまま Enter を押すと再試行します。\n"
@@ -547,8 +557,38 @@ class GasAuthManager:
         return None
 
 
+def _git_config_get(key: str) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", key],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = proc.stdout.strip() if proc.returncode == 0 else ""
+    return value or None
+
+
+def resolve_access_token(remote_name: Optional[str]) -> Optional[str]:
+    """
+    Server access token (`gast_...`) for the GAS Git Server's access control, from
+    `GAS_GIT_ACCESS_TOKEN`, `git config remote.<name>.gasAccessToken`, or `git config gas.accessToken`.
+    """
+    token = os.environ.get("GAS_GIT_ACCESS_TOKEN", "").strip()
+    if not token and remote_name and not remote_name.startswith(("gas::", "http://", "https://")):
+        token = _git_config_get(f"remote.{remote_name}.gasAccessToken") or ""
+    if not token:
+        token = _git_config_get("gas.accessToken") or ""
+    if token and not token.startswith("gast_"):
+        log_err("Ignoring the configured access token: server access tokens start with 'gast_'.")
+        return None
+    return token or None
+
+
 class GasHttpClient:
-    def __init__(self, raw_url: str):
+    def __init__(self, raw_url: str, remote_name: Optional[str] = None):
         endpoint_url, project_name, repo_path = parse_gas_remote_url(raw_url)
         self.endpoint_url = endpoint_url.rstrip("/")
         self.project_name = project_name
@@ -556,6 +596,8 @@ class GasHttpClient:
         self.auth = GasAuthManager(self.endpoint_url)
         self.pool = KeepAliveHttpPool()
         self._working_auth_headers: Optional[Dict[str, str]] = None
+        # Server access token (`gast_...`), sent with every request (never logged).
+        self.access_token = resolve_access_token(remote_name)
 
     def full_git_path(self, sub_path: str) -> str:
         clean_sub = sub_path.lstrip("/")
@@ -569,6 +611,8 @@ class GasHttpClient:
         body: Optional[bytes] = None,
         content_type: Optional[str] = None,
     ) -> bytes:
+        if self.access_token:
+            query_params = dict(query_params, access_token=self.access_token)
         url = normalize_gas_url(self.endpoint_url, self.repo_path, sub_path, query_params)
 
         # Fast path: reuse already-verified auth strategy across chunks without re-probing
@@ -615,7 +659,7 @@ class GasHttpClient:
             except Exception as e:
                 last_error = e
 
-        raise RuntimeError(f"Failed to access GAS Git Server ({url}): {last_error}")
+        raise RuntimeError(f"Failed to access GAS Git Server ({redact_url(url)}): {last_error}")
 
     def _execute_with_redirects(
         self,
@@ -654,9 +698,9 @@ class GasHttpClient:
                         f"Request to GAS Git Server timed out after {sec_desc} while waiting for Google Apps Script & Google Drive to process the operation.\n"
                         "To relax the timeout limit, set the GAS_GIT_TIMEOUT environment variable (e.g. `export GAS_GIT_TIMEOUT=600` for 10 minutes, or `export GAS_GIT_TIMEOUT=0` to disable timeout)."
                     )
-                raise RuntimeError(f"HTTP connection error from GAS ({curr_url}): {e}")
+                raise RuntimeError(f"HTTP connection error from GAS ({redact_url(curr_url)}): {e}")
             except Exception as e:
-                raise RuntimeError(f"HTTP connection error from GAS ({curr_url}): {e}")
+                raise RuntimeError(f"HTTP connection error from GAS ({redact_url(curr_url)}): {e}")
 
             if status in (301, 302, 303, 307, 308):
                 location = headers_map.get("Location") or headers_map.get("location")
@@ -665,7 +709,7 @@ class GasHttpClient:
                 next_url = urllib.parse.urljoin(curr_url, location)
                 if "accounts.google.com" in next_url or "ServiceLogin" in next_url:
                     raise PermissionError(
-                        f"Redirected to Google Login page ({next_url})"
+                        f"Redirected to Google Login page ({redact_url(next_url)})"
                     )
                 if status in (301, 302, 303):
                     curr_method = "GET"
@@ -1442,7 +1486,7 @@ def main() -> int:
 
     raw_url = sys.argv[2]
     try:
-        client = GasHttpClient(raw_url)
+        client = GasHttpClient(raw_url, sys.argv[1])
     except ValueError as e:
         log_err(str(e))
         return 1

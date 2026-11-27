@@ -94,6 +94,7 @@ GLEAM_SRCS := \
 	web/manifest.toml \
 	web/index.html \
 	web/src/gas_git_ui.gleam \
+	web/src/gas_git_ui/access.gleam \
 	web/src/gas_git_ui/api.gleam \
 	web/src/gas_git_ui/gas_git_ffi.mjs \
 	web/src/gas_git_ui/graph.gleam \
@@ -212,6 +213,13 @@ RS_SRCS := \
 	crates/git-storage/Cargo.toml \
 	crates/git-storage/src/lib.rs \
 	crates/git-storage/src/store.rs \
+	crates/git-auth/Cargo.toml \
+	crates/git-auth/src/lib.rs \
+	crates/git-auth/src/access.rs \
+	crates/git-auth/src/acl.rs \
+	crates/git-auth/src/host.rs \
+	crates/git-auth/src/policy.rs \
+	crates/git-auth/src/secrets.rs \
 	crates/git-repo-query/Cargo.toml \
 	crates/git-repo-query/src/lib.rs \
 	crates/git-repo-query/src/query.rs \
@@ -228,6 +236,11 @@ RS_SRCS := \
 	crates/git-repo-api/src/lib.rs \
 	crates/git-admin/Cargo.toml \
 	crates/git-admin/src/lib.rs \
+	crates/git-login/Cargo.toml \
+	crates/git-login/src/lib.rs \
+	crates/git-access-admin/Cargo.toml \
+	crates/git-access-admin/src/lib.rs \
+	crates/git-access-admin/src/admin.rs \
 	crates/examples/basic/Cargo.toml \
 	crates/examples/basic/src/lib.rs \
 	crates/examples/drive/Cargo.toml \
@@ -461,6 +474,14 @@ setup:
 	rustup component add clippy
 	pnpm install --frozen-lockfile
 
+# Access control end to end on the built component (Node, in-memory GAS stand-ins): callers, permissions,
+# tokens, login codes, the admin rules, the Web UI (compiled Gleam modules) driven against it, and branch
+# protection / forks / revocation with real `git push` through git-remote-gas.
+test-access: build-pack
+	node tools/test_access_control.cjs $(CURDIR)
+	node tools/test_web_ui_access.mjs $(CURDIR)
+	python3 tools/test_branch_protection.py
+
 # Remove all build outputs (dist, target, web/build)
 clean:
 	rm -rf dist target web/build
@@ -484,4 +505,4 @@ test-git-e2e: $(DIST_HTML)
 	python3 ./tools/test_gas_git_e2e.py
 
 .PHONY: build-ui build-wasm typecheck check-worlds build-pack push check setup clean rebuild rebuild-push \
-	install-git-remote-gas test-git-e2e
+	install-git-remote-gas test-git-e2e test-access

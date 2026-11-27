@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# World this crate implements. tools/check_wit_worlds.mjs links the crate on its own and fails the build if it
+# World this crate implements. tools/check_wit_worlds.sh links the crate on its own and fails the build if it
 # imports or exports anything this world does not declare.
 [package.metadata.gas]
 world = "git-http-service"
@@ -22,3 +22,4 @@ gix-zlib.workspace = true
 gix-validate.workspace = true
 gas-git-storage.workspace = true
 gas-git-repo-query.workspace = true
+gas-git-auth.workspace = true

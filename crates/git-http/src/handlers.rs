@@ -11,6 +11,10 @@
 //! - `GET  /` or `GET /<project_name>.git`                         (Gleam + Lustre Web UI via `HtmlService`)
 //! - `GET  ?action=list_repos`                                     (JSON list of repositories in `GIT_DRIVE_FOLDER_ID`)
 //! - `POST ?action=create_repo`                                    (Create a new empty `<project_name>.git` repository in Drive)
+//!
+//! Every route checks the caller's permission first (`gas_git_auth::Access`): the caller is identified by
+//! `access_token` (query parameter, or the JSON envelope of a POST) or else the Google session. Reads of a
+//! repository the caller may not read answer exactly like a missing repository.
 
 
 use base64::Engine as _;
@@ -18,7 +22,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use gix_packetline::blocking_io::encode as pkt_encode;
 
 use crate::*;
+use gas_git_auth::{Access, Channel};
 use gas_git_repo_query::*;
+use serde_json::json;
 
 use crate::args::{GasDoGetEvent, GasDoPostEvent};
 use crate::wit::exports::component::gas_git_server::http_handler::WebResponse;
@@ -27,14 +33,75 @@ use crate::wit::gas::content_service::{
     gas_text_output::{GasTextOutput, MimeType},
 };
 
+/// Check that the caller may use a Git service on a repository: `git-upload-pack` (clone / fetch) needs read,
+/// `git-receive-pack` (push) needs write.
+pub(crate) fn authorize_git_service(access: &Access, service: &str, project_name: &str) -> Result<(), String> {
+    match service {
+        "git-upload-pack" => access.check_read(project_name),
+        "git-receive-pack" => access.check_write(project_name),
+        other => Err(format!("Unsupported service '{}'", other)),
+    }
+}
+
+/// JSON body of an `?action=` response refused by access control.
+fn denied_json(error: String) -> GasTextOutput {
+    let body = json!({ "ok": false, "error": error }).to_string();
+    gas_content_service::create_text_output(&body).set_mime_type(MimeType::Json)
+}
+
+/// The repository list as the caller may see it, with their permissions (`viewer`).
+pub(crate) fn visible_state(access: &Access, mut state: WebUiStateResponse) -> WebUiStateResponse {
+    restrict_state(&mut state, |r| access.can_read(r), access.is_admin());
+    let viewer = access.viewer(state.repositories.iter().map(|r| r.name.as_str()));
+    state.viewer = serde_json::to_value(viewer).ok();
+    state
+}
+
+fn visible_state_json(access: &Access, selected: Option<String>) -> GasTextOutput {
+    let state = visible_state(access, build_web_ui_state(selected, None));
+    gas_content_service::create_text_output(&state_json(&state)).set_mime_type(MimeType::Json)
+}
+
+/// Read check for the `?action=` JSON API (`repo` as given by the client).
+fn check_read_repo(access: &Access, repo: &str) -> Result<(), String> {
+    gas_git_storage::parse_project_segment(repo).and_then(|r| access.check_read(&r))
+}
+
+/// The commit browser (HTML / raw files) of a repository the caller may read.
+#[allow(clippy::too_many_arguments)]
+fn browse(
+    access: &Access,
+    event: &GasDoGetEvent,
+    req_path: &str,
+    project_name: &str,
+    commit_ref: &str,
+    subpath: &[String],
+    trailing_slash: bool,
+    encoding: &str,
+    format: &str,
+) -> WebResponse {
+    if let Err(err) = access.check_read(project_name) {
+        if format == "json" {
+            return WebResponse::Text(denied_json(err));
+        }
+        let title = "404 Not Found";
+        let html = render_not_found_error_document(title, req_path, &err, None);
+        return WebResponse::Html(sandboxed_html_output(html, title));
+    }
+    handle_commit_browser_get(event, project_name, commit_ref, subpath, trailing_slash, encoding, format)
+}
+
 pub(crate) fn format_info_refs_output(
+    access: &Access,
     service: &str,
     project_name: &str,
     encoding: &str,
     format: &str,
 ) -> GasTextOutput {
     let content_type = format!("application/x-{}-advertisement", service);
-    match handle_info_refs(service, project_name) {
+    match authorize_git_service(access, service, project_name)
+        .and_then(|()| handle_info_refs(service, project_name))
+    {
         Ok(bytes) => {
             if format == "json" {
                 let b64 = BASE64_STANDARD.encode(&bytes);
@@ -76,14 +143,15 @@ pub(crate) fn format_info_refs_output(
 
 /// Handle GAS `doGet(e)` requests.
 pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
+    let access = Access::resolve(
+        event.parameter.get("access_token").map(|s| s.as_str()),
+        Channel::Http,
+    );
     if let Some(action) = event.parameter.get("action").map(|s| s.as_str()) {
         match action {
             "list_repos" => {
                 let selected = event.parameter.get("repo").cloned();
-                let json = list_repos_json(selected);
-                return WebResponse::Text(
-                    gas_content_service::create_text_output(&json).set_mime_type(MimeType::Json),
-                );
+                return WebResponse::Text(visible_state_json(&access, selected));
             }
             "get_commits" => {
                 let repo = event
@@ -92,6 +160,9 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
                     .or_else(|| event.parameter.get("project_name"))
                     .map(|s| s.as_str())
                     .unwrap_or("");
+                if let Err(e) = check_read_repo(&access, repo) {
+                    return WebResponse::Text(denied_json(e));
+                }
                 let json = get_commits_json(repo);
                 return WebResponse::Text(
                     gas_content_service::create_text_output(&json).set_mime_type(MimeType::Json),
@@ -111,6 +182,9 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
                     .or_else(|| event.parameter.get("oid"))
                     .map(|s| s.as_str())
                     .unwrap_or("");
+                if let Err(e) = check_read_repo(&access, repo) {
+                    return WebResponse::Text(denied_json(e));
+                }
                 let json = get_commit_detail_json(repo, commit_oid);
                 return WebResponse::Text(
                     gas_content_service::create_text_output(&json).set_mime_type(MimeType::Json),
@@ -148,6 +222,7 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
         Ok(GitRoute::InfoRefs { project_name }) => {
             let service = explicit_service.unwrap_or("git-upload-pack");
             WebResponse::Text(format_info_refs_output(
+                &access,
                 service,
                 &project_name,
                 encoding,
@@ -155,12 +230,14 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
             ))
         }
         Ok(GitRoute::UploadPack { project_name }) => WebResponse::Text(format_info_refs_output(
+                &access,
             "git-upload-pack",
             &project_name,
             encoding,
             format,
         )),
         Ok(GitRoute::ReceivePack { project_name }) => WebResponse::Text(format_info_refs_output(
+                &access,
             "git-receive-pack",
             &project_name,
             encoding,
@@ -169,6 +246,7 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
         Ok(GitRoute::WebUiRepo { project_name }) => {
             if let Some(service) = explicit_service {
                 WebResponse::Text(format_info_refs_output(
+                &access,
                     service,
                     &project_name,
                     encoding,
@@ -176,8 +254,10 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
                 ))
             } else {
                 let trailing_slash = req_path.len() > 1 && req_path.ends_with('/');
-                handle_commit_browser_get(
+                browse(
+                    &access,
                     event,
+                    &req_path,
                     &project_name,
                     "",
                     &[],
@@ -192,8 +272,10 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
             commit_ref,
             subpath,
             trailing_slash,
-        }) => handle_commit_browser_get(
+        }) => browse(
+            &access,
             event,
+            &req_path,
             &project_name,
             &commit_ref,
             &subpath,
@@ -211,7 +293,7 @@ pub fn handle_do_get(event: &GasDoGetEvent) -> WebResponse {
                     gas_content_service::create_text_output(&msg).set_mime_type(MimeType::Text),
                 )
             } else {
-                WebResponse::Html(render_web_ui_html(None))
+                WebResponse::Html(render_web_ui_html(&access, None))
             }
         }
         Err(err) => {
@@ -258,6 +340,12 @@ pub fn handle_do_post(event: &mut GasDoPostEvent) -> GasTextOutput {
         None
     };
 
+    let credential = parsed_env
+        .as_ref()
+        .and_then(|e| e.access_token.as_deref())
+        .or_else(|| event.parameter.get("access_token").map(|s| s.as_str()));
+    let mut access = Access::resolve(credential, Channel::Http);
+
     let action = parsed_env
         .as_ref()
         .and_then(|e| e.action.as_deref())
@@ -266,9 +354,7 @@ pub fn handle_do_post(event: &mut GasDoPostEvent) -> GasTextOutput {
     if let Some(act) = action {
         match act {
             "list_repos" => {
-                let json = list_repos_json(None);
-                return gas_content_service::create_text_output(&json)
-                    .set_mime_type(MimeType::Json);
+                return visible_state_json(&access, None);
             }
             "get_commits" => {
                 let repo = parsed_env
@@ -282,6 +368,9 @@ pub fn handle_do_post(event: &mut GasDoPostEvent) -> GasTextOutput {
                             .map(|s| s.as_str())
                     })
                     .unwrap_or("");
+                if let Err(e) = check_read_repo(&access, repo) {
+                    return denied_json(e);
+                }
                 let json = get_commits_json(repo);
                 return gas_content_service::create_text_output(&json)
                     .set_mime_type(MimeType::Json);
@@ -310,6 +399,9 @@ pub fn handle_do_post(event: &mut GasDoPostEvent) -> GasTextOutput {
                             .map(|s| s.as_str())
                     })
                     .unwrap_or("");
+                if let Err(e) = check_read_repo(&access, repo) {
+                    return denied_json(e);
+                }
                 let json = get_commit_detail_json(repo, commit_oid);
                 return gas_content_service::create_text_output(&json)
                     .set_mime_type(MimeType::Json);
@@ -330,8 +422,17 @@ pub fn handle_do_post(event: &mut GasDoPostEvent) -> GasTextOutput {
                     .as_ref()
                     .and_then(|e| e.description.as_deref())
                     .or_else(|| event.parameter.get("description").map(|s| s.as_str()));
-                let json = create_repo_json(repo_name, description);
-                return gas_content_service::create_text_output(&json)
+                if let Err(e) = access.check_create() {
+                    return denied_json(e);
+                }
+                let (mut state, created) = create_repo_state(repo_name, description);
+                if let Some(name) = created
+                    && let Err(e) = access.grant_creator(&name)
+                {
+                    state.error = Some(format!("Repository created, but granting you access failed: {e}"));
+                }
+                let state = visible_state(&access, state);
+                return gas_content_service::create_text_output(&state_json(&state))
                     .set_mime_type(MimeType::Json);
             }
             _ => {}
@@ -387,23 +488,26 @@ pub fn handle_do_post(event: &mut GasDoPostEvent) -> GasTextOutput {
         };
 
     let explicit_svc_str = explicit_service.as_deref();
+    let run_service = |svc: &str, project_name: &str| -> Result<Vec<u8>, String> {
+        authorize_git_service(&access, svc, project_name)?;
+        match svc {
+            "git-upload-pack" => handle_upload_pack(&req_bytes, project_name),
+            "git-receive-pack" => handle_receive_pack(&req_bytes, project_name, &access),
+            other => Err(format!("Unsupported POST service '{}'", other)),
+        }
+    };
     let (service, result) = match parse_git_path(&req_path) {
         Ok(GitRoute::UploadPack { project_name }) => (
             "git-upload-pack",
-            handle_upload_pack(&req_bytes, &project_name),
+            run_service("git-upload-pack", &project_name),
         ),
         Ok(GitRoute::ReceivePack { project_name }) => (
             "git-receive-pack",
-            handle_receive_pack(&req_bytes, &project_name),
+            run_service("git-receive-pack", &project_name),
         ),
         Ok(GitRoute::WebUiRepo { project_name }) | Ok(GitRoute::InfoRefs { project_name }) => {
             let svc = explicit_svc_str.unwrap_or("git-upload-pack");
-            let res = match svc {
-                "git-upload-pack" => handle_upload_pack(&req_bytes, &project_name),
-                "git-receive-pack" => handle_receive_pack(&req_bytes, &project_name),
-                other => Err(format!("Unsupported POST service '{}'", other)),
-            };
-            (svc, res)
+            (svc, run_service(svc, &project_name))
         }
         Ok(GitRoute::CommitBrowser { .. }) => (
             explicit_svc_str.unwrap_or("git-upload-pack"),

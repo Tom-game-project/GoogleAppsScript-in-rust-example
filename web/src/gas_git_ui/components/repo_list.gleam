@@ -13,10 +13,12 @@ import lustre/event
 pub fn view_repositories_table(
   base_url: String,
   repositories: List(RepoSummary),
+  permission_of: fn(String) -> String,
   is_loading: Bool,
   on_refresh: msg,
   on_select_project: fn(Option(String)) -> msg,
   on_view_commits: fn(String, String) -> msg,
+  on_fork: fn(String) -> msg,
 ) -> Element(msg) {
   let count_str = int.to_string(list.length(repositories))
 
@@ -36,7 +38,7 @@ pub fn view_repositories_table(
       [] ->
         html.p([], [
           text(
-            "まだリポジトリがありません。上のフォームから新しいリポジトリを作成してください。(No repositories found in Google Drive folder.)",
+            "表示できるリポジトリがありません (No repositories you can access). ログインすると、許可されたリポジトリが表示されます。",
           ),
         ])
       repos ->
@@ -47,6 +49,7 @@ pub fn view_repositories_table(
               html.th([], [text("Description")]),
               html.th([], [text("Status / HEAD")]),
               html.th([], [text("Branches")]),
+              html.th([], [text("Your access / 権限")]),
               html.th([], [text("Remote URL (git remote add)")]),
               html.th([], [text("Actions")]),
             ]),
@@ -54,7 +57,14 @@ pub fn view_repositories_table(
           html.tbody(
             [],
             list.map(repos, fn(repo) {
-              view_repo_row(base_url, repo, on_select_project, on_view_commits)
+              view_repo_row(
+                base_url,
+                repo,
+                permission_of(repo.name),
+                on_select_project,
+                on_view_commits,
+                on_fork,
+              )
             }),
           ),
         ])
@@ -65,8 +75,10 @@ pub fn view_repositories_table(
 fn view_repo_row(
   base_url: String,
   repo: RepoSummary,
+  permission: String,
   on_select_project: fn(Option(String)) -> msg,
   on_view_commits: fn(String, String) -> msg,
+  on_fork: fn(String) -> msg,
 ) -> Element(msg) {
   let remote_url = types.format_remote_url(base_url, repo.name)
   let status_text = types.format_repo_status(repo)
@@ -76,6 +88,7 @@ fn view_repo_row(
     html.td([], [text(repo.description)]),
     html.td([], [html.code([], [text(status_text)])]),
     html.td([], [text(int.to_string(repo.branch_count))]),
+    html.td([], [text(types.permission_label(permission))]),
     html.td([], [html.code([], [text(remote_url)])]),
     html.td([], [
       html.button(
@@ -86,6 +99,17 @@ fn view_repo_row(
         [text("Graph & Log / グラフ・履歴")],
       ),
       text(" "),
+      case types.can_fork(permission) && repo.head_oid != "" {
+        True ->
+          html.span([], [
+            html.button(
+              [attribute.type_("button"), event.on_click(on_fork(repo.name))],
+              [text("Fork を作成")],
+            ),
+            text(" "),
+          ])
+        False -> text("")
+      },
       html.button(
         [
           attribute.type_("button"),
@@ -97,10 +121,9 @@ fn view_repo_row(
       case string.trim(repo.folder_url) {
         "" -> text("")
         url ->
-          html.a(
-            [attribute.href(url), attribute.target("_blank")],
-            [text("[Drive Folder]")],
-          )
+          html.a([attribute.href(url), attribute.target("_blank")], [
+            text("[Drive Folder]"),
+          ])
       },
     ]),
   ])

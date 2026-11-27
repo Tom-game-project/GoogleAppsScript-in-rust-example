@@ -1,9 +1,11 @@
 //! `doGet` / `doPost` service (world `git-http-service`, export `http-handler`):
 //! Git Smart HTTP (info/refs, upload-pack, receive-pack), the Web UI page, the commit browser and the
-//! `?action=` JSON API. Host services: `git-repo-query` + ContentService, HtmlService, LockService.
+//! `?action=` JSON API. Host services: `git-repo-query` + `git-auth` + ContentService, HtmlService, LockService.
+//! Every route checks the caller's permission (`gas_git_auth::Access`) before touching a repository.
 #![deny(unsafe_code)]
 
-/// WIT bindings of the `git-http-service` world: git-repo-query + ContentService, HtmlService, LockService.
+/// WIT bindings of the `git-http-service` world: git-repo-query + git-auth + ContentService, HtmlService,
+/// LockService.
 /// Everything this crate can call on the host is generated here; an interface the world does not import has no
 /// Rust path, so using it is a compile error. (Interfaces of included worlds are shared with the crates that
 /// generated them through `with`, so their types are identical across crates.)
@@ -27,6 +29,8 @@ pub mod wit {
             "gas:cache-service/gas-cache-service@0.1.0-alpha": gas_git_storage::wit::gas::cache_service::gas_cache_service,
             "gas:script-app/gas-script-types@0.1.0-alpha": gas_git_repo_query::wit::gas::script_app::gas_script_types,
             "gas:script-app/gas-script-app@0.1.0-alpha": gas_git_repo_query::wit::gas::script_app::gas_script_app,
+            "gas:session/gas-session@0.1.0-alpha": gas_git_auth::wit::gas::session::gas_session,
+            "gas:utilities/gas-utilities@0.1.0-alpha": gas_git_auth::wit::gas::utilities::gas_utilities,
         },
         generate_all
     });

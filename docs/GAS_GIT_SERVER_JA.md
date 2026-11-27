@@ -173,6 +173,7 @@ PACK の delta 適用 (`apply_git_delta`) とバンドル形式の保存・読�
 | 環境変数名 | 必須 | デフォルト値 | 説明 |
 | :--- | :---: | :---: | :--- |
 | **`GAS_GIT_TIMEOUT`** | 任意 | `300` (秒) | HTTP リクエストのタイムアウト秒数。`export GAS_GIT_TIMEOUT=600` で延長、`0` 以下で無制限 |
+| **`GAS_GIT_ACCESS_TOKEN`** | 任意 | なし | サーバーのアクセストークン（`gast_…`、Web UI で発行）。`git config remote.<name>.gasAccessToken` / `git config gas.accessToken` でも可。`access_token` クエリパラメーターで送信され、サーバーのリポジトリ権限の判定に使われる（[ACCESS_CONTROL.md](ACCESS_CONTROL.md)） |
 | **`GAS_GIT_TOKEN`** | 任意 | なし | OAuth 2.0 Bearer アクセストークン（`gcloud auth print-access-token` 等）。未設定時は匿名 → キャッシュ済み認証情報 → `~/.clasprc.json` → 対話プロンプトの順に試行 |
 | **`GAS_GIT_COOKIE`** | 任意 | なし | OAuth トークンの代わりにブラウザセッション Cookie (`SID=...; HSID=...`) を使う場合に指定 |
 | **`GAS_GIT_CHUNK_OBJECTS`** | 任意 | `2500` | 分割 push 1 回あたりの最大オブジェクト数 |

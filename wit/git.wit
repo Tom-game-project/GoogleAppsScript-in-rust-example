@@ -22,18 +22,70 @@ interface http-handler {
 	do-post: func(event-json: string) -> gas-text-output;
 }
 
+// 資格情報 (`credential: option<string>`) は呼び出し元を表す (docs/ACCESS_CONTROL.md):
+//   `gast_...` … アクセストークン (git-remote-gas / Web UI。管理画面か自分で発行、長期間有効)
+//   `gass_...` … ログインセッション (Gmail に届いたログインコードと交換、最長 6 時間)
+//   none       … Google アカウントのセッション (オーナー / 同じ Workspace ドメインのユーザー)、なければ匿名
+// 権限 (リポジトリごとの read / write、作成、管理者) はメールアドレスに対して付与する。
+
 /// Web UI が `google.script.run` で呼ぶ API。戻り値はすべて JSON 文字列。
+/// 呼び出し元が読めないリポジトリは一覧に出ず、存在しないものと同じエラーになる。
 interface repo-api {
-	list-repos: func() -> string;
-	create-repo: func(repo: string, description: option<string>) -> string;
-	get-commits: func(repo: string) -> string;
-	get-commit-detail: func(repo: string, commit-oid: string) -> string;
+	list-repos: func(credential: option<string>) -> string;
+	create-repo: func(credential: option<string>, repo: string, description: option<string>) -> string;
+	get-commits: func(credential: option<string>, repo: string) -> string;
+	get-commit-detail: func(credential: option<string>, repo: string, commit-oid: string) -> string;
+	/// 呼び出し元の fork を作る: 既定ブランチの先頭を指す `refs/heads/forks/<email>/<既定ブランチ名>` を作成する
+	/// (fork は同じリポジトリ内のブランチ領域なので、Drive の容量を使わない)。`fork` 以上の権限が必要。
+	create-fork: func(credential: option<string>, repo: string) -> string;
 }
 
-/// GAS エディタから手動で実行する管理コマンド。
+/// ログインと自分のアクセストークンの管理 (Web UI の `google.script.run`)。戻り値はすべて JSON 文字列。
+interface auth-api {
+	/// 呼び出し元のメールアドレス・認証方法・権限。
+	whoami: func(credential: option<string>) -> string;
+	/// 登録済みのメールアドレスにログインコードを送る (未登録でも同じ応答を返す)。
+	request-login-code: func(email: string) -> string;
+	/// ログインコードをログインセッション (`gass_...`) と交換する。
+	verify-login-code: func(email: string, code: string) -> string;
+	/// ログインセッションを破棄する (アクセストークンは失効させない)。
+	logout: func(credential: option<string>) -> string;
+	list-my-tokens: func(credential: option<string>) -> string;
+	/// 新しいアクセストークンを発行する。トークン本体はこの応答でしか返さない。
+	create-my-token: func(credential: option<string>, label: string, expires-in-days: option<u32>) -> string;
+	revoke-my-token: func(credential: option<string>, token-id: string) -> string;
+}
+
+/// 管理画面 (管理者のみ)。戻り値はすべて JSON 文字列。
+interface access-admin {
+	/// ユーザー・リポジトリの公開範囲・設定・発行済みトークン (本体は含まない)・監査ログ。
+	get-access-config: func(credential: option<string>) -> string;
+	/// ユーザーを追加 / 更新する (`user-json` は docs/ACCESS_CONTROL.md の形式)。
+	/// `send-invitation` なら Gmail に招待メールを送る (トークンは送らない)。
+	save-user: func(credential: option<string>, user-json: string, send-invitation: bool) -> string;
+	/// ユーザーとそのアクセストークンを削除する。
+	delete-user: func(credential: option<string>, email: string) -> string;
+	/// `visibility`: "private" | "internal" | "public"
+	save-repo-policy: func(credential: option<string>, repo: string, visibility: string) -> string;
+	/// リポジトリのブランチ保護ルールを置き換える (`rules-json` はルールの配列、docs/ACCESS_CONTROL.md)。
+	save-branch-protection: func(credential: option<string>, repo: string, rules-json: string) -> string;
+	/// ユーザーを即座に停止 / 再開する (停止中はトークン・ログインセッションも使えない)。
+	set-user-suspended: func(credential: option<string>, email: string, suspended: bool) -> string;
+	/// ユーザーのアクセストークンをすべて削除し、ログインセッションをすべて無効にする。
+	revoke-user-credentials: func(credential: option<string>, email: string) -> string;
+	save-settings: func(credential: option<string>, settings-json: string) -> string;
+	/// ユーザーのアクセストークンを発行する。トークン本体はこの応答でしか返さない。
+	issue-token: func(credential: option<string>, email: string, label: string, expires-in-days: option<u32>) -> string;
+	revoke-token: func(credential: option<string>, token-id: string) -> string;
+}
+
+/// GAS エディタから手動で実行する管理コマンド。Web アプリの訪問者も `google.script.run` で呼べてしまうため、
+/// どれも Google セッションのオーナー以外からの呼び出しを拒否する。
 interface repo-admin {
 	/// 空のリポジトリを作成し、結果のメッセージを返す (ログにも出力)。
 	init-repo: func(repo: option<string>) -> string;
+	/// オーナー用のアクセストークンを発行して実行ログに出す (匿名公開などで管理画面に入れないときの初期設定用)。
+	issue-owner-token: func(label: option<string>) -> string;
 }
 
 // ---------------------------------------------------------------------------
@@ -54,6 +106,21 @@ world git-storage {
 	import gas:cache-service/gas-cache-service@0.1.0-alpha;
 }
 
+/// 認証・認可層 (呼び出し元の特定と権限の判定)。export は持たず、各サービスが include する。
+///   Properties    … ユーザー・リポジトリの権限・設定・トークン (ハッシュのみ)
+///   Cache         … ログインコードとログインセッション
+///   Session       … Google セッションのユーザー (オーナー / 同じドメイン) とオーナーのメールアドレス
+///   Utilities     … トークンの SHA-256 と乱数 (getUuid を SHA-256 で混ぜる。
+///                   wasi:random は u64 の受け渡しが GAS 向けの BigInt→JSBI 変換で壊れるため使わない)
+///   system-clock  … 有効期限
+world git-auth {
+	import wasi:clocks/system-clock@0.3.2;
+	import gas:property/properties-service@0.1.0-alpha;
+	import gas:cache-service/gas-cache-service@0.1.0-alpha;
+	import gas:session/gas-session@0.1.0-alpha;
+	import gas:utilities/gas-utilities@0.1.0-alpha;
+}
+
 /// リポジトリ情報の参照層 (一覧・作成・コミット一覧・差分の JSON)。export は持たず、
 /// HTTP サービスと Web UI API サービスが共通で include する。
 ///   ScriptApp … 一覧に表示する /exec URL
@@ -68,6 +135,7 @@ world git-repo-query {
 ///   LockService    … push (receive-pack) の排他
 world git-http-service {
 	include git-repo-query;
+	include git-auth;
 	import gas:content-service/gas-content-service@0.1.0-alpha;
 	import gas:html-service/gas-html-service@0.1.0-alpha;
 	import gas:lock-service/gas-lock-service@0.1.0-alpha;
@@ -75,18 +143,42 @@ world git-http-service {
 	export http-handler;
 }
 
-/// google.script.run の Web UI API サービス。参照層以外には依存しない。
+/// google.script.run の Web UI API サービス。
+///   LockService … fork の作成 (ref の更新を push と排他にする)
 world git-repo-api-service {
 	include git-repo-query;
+	include git-auth;
+	import gas:lock-service/gas-lock-service@0.1.0-alpha;
 
 	export repo-api;
 }
 
-/// 管理コマンド (`git_init_repo`)。ストレージ層以外には依存しない。
+/// 管理コマンド (`git_init_repo`, `git_issue_owner_token`)。ストレージ層と認証層以外には依存しない。
 world git-admin-command {
 	include git-storage;
+	include git-auth;
 
 	export repo-admin;
+}
+
+/// ログインサービス (Gmail のログインコード、自分のアクセストークン)。
+///   MailApp … ログインコードのメール
+world git-login-service {
+	include git-auth;
+	import gas:mail-app/gas-mail-app@0.1.0-alpha;
+
+	export auth-api;
+}
+
+/// 管理画面のサービス (ユーザー・権限・公開範囲・トークン)。
+///   MailApp   … 招待メール
+///   ScriptApp … 招待メールに載せる /exec URL
+world git-access-admin-service {
+	include git-auth;
+	import gas:mail-app/gas-mail-app@0.1.0-alpha;
+	import gas:script-app/gas-script-app@0.1.0-alpha;
+
+	export access-admin;
 }
 
 /// Git サーバー全体 (サンプルなしでデプロイする場合の world)。
@@ -94,4 +186,6 @@ world git-server {
 	include git-http-service;
 	include git-repo-api-service;
 	include git-admin-command;
+	include git-login-service;
+	include git-access-admin-service;
 }

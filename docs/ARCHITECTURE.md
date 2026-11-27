@@ -82,7 +82,11 @@ appsscript.json ──► dist/appsscript.json ───────────
 | `wasi_showcase_example` | スクリプトプロパティ（秘密情報を含み得る）の値をログに出さない |
 | `git-remote-gas` | Bearer トークン / Cookie はリダイレクト先が設定したオリジンか `https://*.google.com` の場合のみ送信（Cookie は `https://*.googleusercontent.com` にも送信）。任意ホストや平文 HTTP への漏洩を防止。認証キャッシュは最初から `0600` で作成 |
 
-Web アプリは `appsscript.json` で `"access": "MYSELF"` としているため、デプロイしたユーザー以外はアクセスできません。公開範囲を広げる場合は、push などの書き込み操作が誰でも行えるようになる点に注意してください。
+| ブランチ保護 / fork | receive-pack で ref ごとに判定（早送りかどうかは祖先を辿って確認）。拒否した ref は `ng` で報告。既定ブランチ（HEAD）の削除は常に拒否 |
+| アクセス制御 | 全ルート（Git Smart HTTP・`?action=` API・コミットブラウザ・Web UI の初期状態・`google.script.run` の全関数）で呼び出し元を識別し、リポジトリごとの read / write を確認。読めないリポジトリは「存在しない」と同じ応答。詳細は [ACCESS_CONTROL.md](ACCESS_CONTROL.md) |
+| `google.script.run` | 訪問者が任意のグローバル関数を呼べるため、エディタ用の `git_init_repo` / `git_issue_owner_token` と GAS API サンプルは Google セッションのオーナー以外を拒否（以前は誰でもリポジトリを作成できた） |
+
+Web アプリは `appsscript.json` で `"access": "MYSELF"` としているため、既定ではデプロイしたユーザー以外はアクセスできません。公開する場合は、先に管理画面でユーザーと権限を登録します（[ACCESS_CONTROL.md](ACCESS_CONTROL.md)）。ACL が空なら、公開してもオーナー以外は何もできません。
 
 ---
 
@@ -111,10 +115,13 @@ world は **コマンド／サービス単位** に分かれています。各 w
 | world | export (interface) | import (ホスト機能) | 用途 / GAS グローバル関数 | クレート |
 | :--- | :--- | :--- | :--- | :--- |
 | `git-storage` | なし | Drive, Properties, Cache, Logger, `wasi:clocks/system-clock` | Git ストレージ層 (`GasGitStore`) | `crates/git-storage` |
+| `git-auth` | なし | Properties, Cache, Session, Utilities, `wasi:clocks/system-clock` | 呼び出し元の識別と権限判定 (`Access`)、トークン・ログインコード ([ACCESS_CONTROL.md](ACCESS_CONTROL.md)) | `crates/git-auth` |
 | `git-repo-query` | なし | git-storage + ScriptApp | 一覧・作成・コミット一覧・差分の JSON、`/exec` URL | `crates/git-repo-query` |
-| `git-http-service` | `http-handler` (`do-get`, `do-post`) | git-repo-query + ContentService, HtmlService, LockService | `doGet` / `doPost` (Git Smart HTTP, Web UI, コミットブラウザ, `?action=` API) | `crates/git-http` |
-| `git-repo-api-service` | `repo-api` (`list-repos`, `create-repo`, `get-commits`, `get-commit-detail`) | git-repo-query のみ | `git_list_repos` などの `google.script.run` API | `crates/git-repo-api` |
-| `git-admin-command` | `repo-admin` (`init-repo`) | git-storage のみ | `git_init_repo` | `crates/git-admin` |
+| `git-http-service` | `http-handler` (`do-get`, `do-post`) | git-repo-query + git-auth + ContentService, HtmlService, LockService | `doGet` / `doPost` (Git Smart HTTP, Web UI, コミットブラウザ, `?action=` API) | `crates/git-http` |
+| `git-repo-api-service` | `repo-api` (`list-repos`, `create-repo`, `get-commits`, `get-commit-detail`, `create-fork`) | git-repo-query + git-auth + LockService（fork の ref 作成を push と排他） | `git_list_repos`, `git_create_fork` などの `google.script.run` API | `crates/git-repo-api` |
+| `git-admin-command` | `repo-admin` (`init-repo`, `issue-owner-token`) | git-storage + git-auth | `git_init_repo`, `git_issue_owner_token`（Google セッションのオーナーのみ） | `crates/git-admin` |
+| `git-login-service` | `auth-api` (`whoami`, `request-login-code`, `verify-login-code`, `logout`, 自分のトークン) | git-auth + MailApp | `git_auth_*`（Gmail のログインコード） | `crates/git-login` |
+| `git-access-admin-service` | `access-admin` (ユーザー・公開範囲・ブランチ保護・停止 / 失効・設定・トークン) | git-auth + MailApp + ScriptApp | `git_admin_*`（管理画面、管理者のみ） | `crates/git-access-admin` |
 | `*-examples-command` (8 個) | `basic-examples`, `drive-examples`, … | それぞれのサンプルが使う 1〜2 サービスのみ | `aaa`, `spreadsheet_example`, … | `crates/examples/*` |
 | `git-server` / `examples` / **`gas-app`** | 上の和 | 上の和 | **`gas-app` が既定でデプロイする world** | ルートクレート（ロジックなし、リンクするだけ） |
 
@@ -142,9 +149,10 @@ world は **コマンド／サービス単位** に分かれています。各 w
 
 | 構成 | Wasm コア | `dist/main.js` | 主な import |
 | :--- | ---: | ---: | :--- |
-| `make`（`gas-app`） | 784 KB | 1,559 KB | Git サーバー + サンプル (Spreadsheet, UrlFetch, Utilities, example-resource, WASI 乱数・タイムゾーン・環境変数) |
-| `make EXAMPLES=0`（`git-server`） | 741 KB | 1,366 KB (-12%) | Drive, Properties, Cache, Logger, ContentService, HtmlService, ScriptApp, LockService, `wasi:clocks/system-clock` |
+| `make`（`gas-app`） | 1,006 KB | 1,922 KB | Git サーバー + サンプル (Spreadsheet, UrlFetch, Utilities, example-resource, WASI 乱数・タイムゾーン・環境変数) |
+| `make EXAMPLES=0`（`git-server`） | 963 KB | 1,739 KB (-10%) | Drive, Properties, Cache, Logger, ContentService, HtmlService, ScriptApp, LockService, Session, MailApp, Utilities, `wasi:clocks/system-clock` |
 
+アクセス制御（`git-auth` / `git-login-service` / `git-access-admin-service`）の追加で Wasm コアは約 186 KB（+24%、`gas-app` で 784 → 970 KB）、ブランチ保護・fork・即時停止でさらに約 36 KB 増えました。大半は ACL の各レコード型ごとに生成される serde / `BTreeMap` のコードで、1 か所に集中した大きな要因はありません。
 （クレート分割前と比べると、クレート境界でインライン化の位置が変わるため約 0.8% 大きくなっています。`wasi:io` / `wasi:cli/std*` / `monotonic-clock` などの WASI 0.2 import は Rust 標準ライブラリのランタイムが wasm32-wasip2 で常に追加するもので、world には書きません。）
 
 ---

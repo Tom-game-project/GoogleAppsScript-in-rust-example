@@ -25,6 +25,9 @@ pub struct WebUiStateResponse {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The caller and their permissions (set by the service that checked access, see `restrict_state`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<serde_json::Value>,
 }
 
 
@@ -66,6 +69,7 @@ pub fn build_web_ui_state(
                     repositories: repos,
                     message,
                     error: None,
+                    viewer: None,
                 },
                 Err(err) => WebUiStateResponse {
                     ok: false,
@@ -77,6 +81,7 @@ pub fn build_web_ui_state(
                     repositories: Vec::new(),
                     message: None,
                     error: Some(err),
+                    viewer: None,
                 },
             }
         }
@@ -90,34 +95,56 @@ pub fn build_web_ui_state(
             repositories: Vec::new(),
             message: None,
             error: Some(err),
+            viewer: None,
         },
     }
 }
 
-/// Serialize the current repository list state as JSON (used by `git_list_repos` and `?action=list_repos`).
-pub fn list_repos_json(selected_project: Option<String>) -> String {
-    let state = build_web_ui_state(selected_project, None);
-    serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+/// Keep only the repositories the caller may read, and hide where they are stored (Drive folder ids / URLs)
+/// unless `show_storage` (administrators). `viewer` describes the caller for the Web UI.
+pub fn restrict_state(
+    state: &mut WebUiStateResponse,
+    can_read: impl Fn(&str) -> bool,
+    show_storage: bool,
+) {
+    state.repositories.retain(|r| can_read(&r.name));
+    if state.selected_project.as_deref().is_some_and(|p| !can_read(p)) {
+        state.selected_project = None;
+    }
+    if !show_storage {
+        state.drive_folder_id.clear();
+        state.drive_folder_url.clear();
+        for r in &mut state.repositories {
+            r.folder_id.clear();
+            r.folder_url.clear();
+        }
+    }
 }
 
-/// Create a new empty repository in Google Drive and return the updated `WebUiStateResponse` as JSON.
-pub fn create_repo_json(project_name: &str, description: Option<&str>) -> String {
+/// Create a new empty repository in Google Drive. Returns the updated state and the created repository's name.
+/// (Callers check that the caller may create repositories first.)
+pub fn create_repo_state(project_name: &str, description: Option<&str>) -> (WebUiStateResponse, Option<String>) {
     match GasGitStore::create_repository(project_name, description) {
         Ok(summary) => {
             let msg = format!(
                 "Repository '{}.git' created in Google Drive.",
                 summary.name
             );
-            let state = build_web_ui_state(Some(summary.name), Some(msg));
-            serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+            let name = summary.name.clone();
+            (build_web_ui_state(Some(summary.name), Some(msg)), Some(name))
         }
         Err(err) => {
             let mut state = build_web_ui_state(None, None);
             state.ok = false;
             state.error = Some(err);
-            serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+            (state, None)
         }
     }
+}
+
+/// Serialize a state (or `{}` on failure).
+pub fn state_json(state: &WebUiStateResponse) -> String {
+    serde_json::to_string(state).unwrap_or_else(|_| "{}".to_string())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

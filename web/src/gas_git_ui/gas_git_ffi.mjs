@@ -17,13 +17,150 @@
 // for maximum compatibility with all bundlers and Google Apps Script HtmlService environments.
 
 import { toList } from "../gleam.mjs";
-import { Commit, CommitDetail, CommitFileChange, CommitTreeEntry, RepoCommits, RepoSummary, ServerState } from "./types.mjs";
+import {
+  AccessSettings,
+  AdminConfig,
+  AdminUser,
+  AuditEntry,
+  BranchRule,
+  Commit,
+  CommitDetail,
+  CommitFileChange,
+  CommitTreeEntry,
+  ForkResult,
+  IssuedToken,
+  RepoCommits,
+  RepoSummary,
+  ServerState,
+  TokenInfo,
+  Viewer,
+} from "./types.mjs";
 
 const IDB_NAME = "GasGitServerCacheDB";
 const IDB_VERSION = 3;
 const STORE_REPO_COMMITS = "repo_commits_v3";
 const STORE_COMMIT_DETAILS = "commit_details";
 const CACHE_STORAGE_NAME = "gas-git-cache-v3";
+
+// ============================================================================
+// Credential (access token `gast_…` / login session `gass_…`), see docs/ACCESS_CONTROL.md
+// ============================================================================
+//
+// Kept in `sessionStorage` (cleared when the tab closes) and passed as the first argument of every
+// `google.script.run` call; the server identifies the caller from it, or else from the Google session.
+
+const CREDENTIAL_KEY = "gas_git_credential";
+let memoryCredential = "";
+
+function getCredential() {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      return window.sessionStorage.getItem(CREDENTIAL_KEY) || memoryCredential;
+    }
+  } catch (_e) {
+    // Storage may be blocked in the sandboxed iframe; fall back to memory.
+  }
+  return memoryCredential;
+}
+
+function setCredential(credential) {
+  memoryCredential = credential || "";
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      if (memoryCredential) {
+        window.sessionStorage.setItem(CREDENTIAL_KEY, memoryCredential);
+      } else {
+        window.sessionStorage.removeItem(CREDENTIAL_KEY);
+      }
+    }
+  } catch (_e) {
+    // ignore
+  }
+}
+
+/// Credential argument for google.script.run (`null` = none).
+function credentialArg() {
+  return getCredential() || null;
+}
+
+/// `&access_token=…` for the HTTP fallback (outside HtmlService).
+function credentialQuery() {
+  const c = getCredential();
+  return c ? "&access_token=" + encodeURIComponent(c) : "";
+}
+
+function hasScriptRun() {
+  return (
+    typeof window !== "undefined" &&
+    window.google &&
+    window.google.script &&
+    window.google.script.run
+  );
+}
+
+/// Call a GAS global through google.script.run; JSON `{ ok: false, error }` answers go to `onError`.
+function runServer(name, args, onSuccess, onError) {
+  if (!hasScriptRun()) {
+    onError("google.script.run is not available (open the Web UI from the web app URL)");
+    return;
+  }
+  const runner = window.google.script.run
+    .withSuccessHandler(function (res) {
+      let data;
+      try {
+        data = typeof res === "string" ? JSON.parse(res) : res;
+      } catch (e) {
+        onError(String(e));
+        return;
+      }
+      if (!data || data.ok === false) {
+        onError(String((data && data.error) || "Request failed"));
+        return;
+      }
+      try {
+        onSuccess(data);
+      } catch (e) {
+        onError(String(e));
+      }
+    })
+    .withFailureHandler(function (err) {
+      onError(String((err && err.message) || err));
+    });
+  runner[name].apply(runner, args);
+}
+
+/// Remove every cached commit log / commit detail (on sign-out, so the next user of this browser cannot
+/// read repositories they have no access to from the cache).
+function clearPersistentCaches() {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const keys = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.indexOf("gas_git_") === 0) keys.push(k);
+      }
+      keys.forEach(function (k) {
+        window.localStorage.removeItem(k);
+      });
+    }
+  } catch (_e) {
+    // ignore
+  }
+  try {
+    if (typeof window !== "undefined" && window.indexedDB) {
+      window.indexedDB.deleteDatabase(IDB_NAME);
+    }
+  } catch (_e) {
+    // ignore
+  }
+  try {
+    if (typeof window !== "undefined" && window.caches) {
+      window.caches.delete(CACHE_STORAGE_NAME);
+    }
+  } catch (_e) {
+    // ignore
+  }
+}
 
 function isCommitPayloadGraphComplete(data, cleanHead) {
   if (!data || !data.ok || !Array.isArray(data.commits)) {
@@ -449,6 +586,114 @@ function decodeServerState(rawPayload) {
     toList(repoItems),
     String((data && data.message) || ""),
     String((data && data.error) || ""),
+    decodeViewer(data && data.viewer),
+  );
+}
+
+function decodeViewer(v) {
+  const perms = v && v.permissions && typeof v.permissions === "object" ? v.permissions : {};
+  return new Viewer(
+    Boolean(v && v.authenticated),
+    String((v && v.email) || ""),
+    String((v && v.source) || "anonymous"),
+    Boolean(v && v.is_owner),
+    Boolean(v && v.is_admin),
+    Boolean(v && v.can_create_repos),
+    toList(
+      Object.keys(perms).map(function (k) {
+        return [k, String(perms[k])];
+      }),
+    ),
+    Boolean(v ? v.login_code_enabled !== false : true),
+    Boolean(v ? v.allow_user_tokens !== false : true),
+    String((v && v.credential_error) || ""),
+  );
+}
+
+function decodeTokens(list) {
+  return toList(
+    (Array.isArray(list) ? list : []).map(function (t) {
+      return new TokenInfo(
+        String(t.id || ""),
+        String(t.email || ""),
+        String(t.label || ""),
+        Number(t.created_at_ms || 0),
+        Number(t.expires_at_ms || 0),
+        String(t.created_by || ""),
+        Boolean(t.expired),
+      );
+    }),
+  );
+}
+
+function decodeAdminConfig(data) {
+  const users = (Array.isArray(data.users) ? data.users : []).map(function (u) {
+    const repos = u.repos && typeof u.repos === "object" ? u.repos : {};
+    return new AdminUser(
+      String(u.email || ""),
+      String(u.role || "user"),
+      Boolean(u.can_create_repos),
+      Boolean(u.disabled),
+      toList(
+        Object.keys(repos).map(function (k) {
+          return [k, String(repos[k])];
+        }),
+      ),
+      String(u.note || ""),
+    );
+  });
+  const policies = data.repo_policies && typeof data.repo_policies === "object" ? data.repo_policies : {};
+  const protection = data.branch_protection && typeof data.branch_protection === "object" ? data.branch_protection : {};
+  const st = data.settings || {};
+  const audit = (Array.isArray(data.audit) ? data.audit : []).map(function (a) {
+    return new AuditEntry(
+      Number(a.at_ms || 0),
+      String(a.actor || ""),
+      String(a.action || ""),
+      String(a.detail || ""),
+    );
+  });
+  return new AdminConfig(
+    String(data.owner || ""),
+    toList(users),
+    toList(
+      Object.keys(policies).map(function (k) {
+        return [k, String(policies[k])];
+      }),
+    ),
+    toList(
+      Object.keys(protection).map(function (repo) {
+        const rules = Array.isArray(protection[repo]) ? protection[repo] : [];
+        return [
+          repo,
+          toList(
+            rules.map(function (r) {
+              return new BranchRule(
+                String(r.pattern || ""),
+                Boolean(r.allow_force_push),
+                Boolean(r.allow_deletion),
+                Boolean(r.restrict_push),
+                toList((Array.isArray(r.allowed_pushers) ? r.allowed_pushers : []).map(String)),
+                Boolean(r.enforce_admins),
+              );
+            }),
+          ),
+        ];
+      }),
+    ),
+    new AccessSettings(
+      Boolean(st.require_token_for_http_write),
+      st.login_code_enabled !== false,
+      st.allow_user_tokens !== false,
+      Number(st.session_hours || 6),
+      Number(st.max_token_days === undefined ? 365 : st.max_token_days),
+      Boolean(st.read_only),
+    ),
+    decodeTokens(data.tokens),
+    toList(audit),
+    Number(data.mail_quota || 0),
+    String((data.issued && data.issued.token) || ""),
+    String(data.message || (data.invitation_sent ? "招待メールを送信しました。" : "")),
   );
 }
 
@@ -663,8 +908,12 @@ export function loadInitialOrRemoteState(onSuccess, onError) {
     ) {
       const initial = window.__GAS_GIT_INITIAL_STATE__;
       window.__GAS_GIT_INITIAL_STATE__ = null;
-      onSuccess(decodeServerState(initial));
-      return;
+      // The embedded state reflects the Google session only; with a stored credential (login session /
+      // token) the list may differ, so fetch it with the credential instead.
+      if (!getCredential()) {
+        onSuccess(decodeServerState(initial));
+        return;
+      }
     }
   } catch (err) {
     onError(String(err));
@@ -691,11 +940,11 @@ export function fetchRepositories(onSuccess, onError) {
       .withFailureHandler(function (err) {
         onError(String((err && err.message) || err));
       })
-      .git_list_repos();
+      .git_list_repos(credentialArg());
     return;
   }
 
-  fetch("?action=list_repos", { headers: { Accept: "application/json" } })
+  fetch("?action=list_repos" + credentialQuery(), { headers: { Accept: "application/json" } })
     .then(function (resp) {
       return resp.json();
     })
@@ -725,7 +974,7 @@ export function createRepository(projectName, description, onSuccess, onError) {
       .withFailureHandler(function (err) {
         onError(String((err && err.message) || err));
       })
-      .git_create_repo(projectName, description || undefined);
+      .git_create_repo(credentialArg(), projectName, description || null);
     return;
   }
 
@@ -739,6 +988,7 @@ export function createRepository(projectName, description, onSuccess, onError) {
       action: "create_repo",
       project_name: projectName,
       description: description,
+      access_token: getCredential() || undefined,
     }),
   })
     .then(function (resp) {
@@ -781,11 +1031,11 @@ export function fetchRepoCommits(projectName, headOid, forceRefresh, onSuccess, 
         .withFailureHandler(function (err) {
           onError(String((err && err.message) || err));
         })
-        .git_get_commits(projectName);
+        .git_get_commits(credentialArg(), projectName);
       return;
     }
 
-    fetch("?action=get_commits&repo=" + encodeURIComponent(projectName), {
+    fetch("?action=get_commits&repo=" + encodeURIComponent(projectName) + credentialQuery(), {
       headers: { Accept: "application/json" },
     })
       .then(function (resp) {
@@ -873,7 +1123,7 @@ export function fetchCommitDetail(projectName, commitOid, forceRefresh, onSucces
         .withFailureHandler(function (err) {
           onError(String((err && err.message) || err));
         })
-        .git_get_commit_detail(projectName, cleanOid);
+        .git_get_commit_detail(credentialArg(), projectName, cleanOid);
       return;
     }
 
@@ -881,7 +1131,8 @@ export function fetchCommitDetail(projectName, commitOid, forceRefresh, onSucces
       "?action=get_commit_detail&repo=" +
         encodeURIComponent(projectName) +
         "&commit=" +
-        encodeURIComponent(cleanOid),
+        encodeURIComponent(cleanOid) +
+        credentialQuery(),
       {
         headers: { Accept: "application/json" },
       },
@@ -921,4 +1172,238 @@ export function fetchCommitDetail(projectName, commitOid, forceRefresh, onSucces
       runServerFetch();
     },
   );
+}
+
+// ============================================================================
+// Sign-in and access tokens (`auth-api`)
+// ============================================================================
+
+function whoamiThen(onSuccess, onError) {
+  runServer(
+    "git_auth_whoami",
+    [credentialArg()],
+    function (data) {
+      const viewer = decodeViewer(data.viewer);
+      if (viewer.credential_error) {
+        // The stored credential was rejected (expired / revoked): forget it.
+        setCredential("");
+      }
+      onSuccess(viewer);
+    },
+    onError,
+  );
+}
+
+export function fetchWhoami(onSuccess, onError) {
+  whoamiThen(onSuccess, onError);
+}
+
+export function requestLoginCode(email, onSuccess, onError) {
+  runServer(
+    "git_auth_request_code",
+    [email],
+    function (data) {
+      onSuccess(String(data.message || ""));
+    },
+    onError,
+  );
+}
+
+export function verifyLoginCode(email, code, onSuccess, onError) {
+  runServer(
+    "git_auth_verify_code",
+    [email, code],
+    function (data) {
+      clearPersistentCaches();
+      setCredential(String(data.credential || ""));
+      whoamiThen(onSuccess, onError);
+    },
+    onError,
+  );
+}
+
+export function signInWithToken(token, onSuccess, onError) {
+  const clean = String(token || "").trim();
+  if (clean.indexOf("gast_") !== 0) {
+    onError("アクセストークンは gast_ で始まります。");
+    return;
+  }
+  const previous = getCredential();
+  setCredential(clean);
+  whoamiThen(
+    function (viewer) {
+      if (viewer.credential_error) {
+        setCredential(previous);
+        onError(viewer.credential_error);
+        return;
+      }
+      clearPersistentCaches();
+      onSuccess(viewer);
+    },
+    function (err) {
+      setCredential(previous);
+      onError(err);
+    },
+  );
+}
+
+export function signOut(onSuccess, onError) {
+  const credential = credentialArg();
+  setCredential("");
+  clearPersistentCaches();
+  runServer(
+    "git_auth_logout",
+    [credential],
+    function () {
+      whoamiThen(onSuccess, onError);
+    },
+    onError,
+  );
+}
+
+export function fetchMyTokens(onSuccess, onError) {
+  runServer(
+    "git_auth_list_my_tokens",
+    [credentialArg()],
+    function (data) {
+      onSuccess(decodeTokens(data.tokens));
+    },
+    onError,
+  );
+}
+
+export function createMyToken(label, days, onSuccess, onError) {
+  runServer(
+    "git_auth_create_my_token",
+    [credentialArg(), label, days > 0 ? days : null],
+    function (data) {
+      onSuccess(new IssuedToken(String((data.issued && data.issued.token) || ""), decodeTokens(data.tokens)));
+    },
+    onError,
+  );
+}
+
+export function revokeMyToken(tokenId, onSuccess, onError) {
+  runServer(
+    "git_auth_revoke_my_token",
+    [credentialArg(), tokenId],
+    function (data) {
+      onSuccess(decodeTokens(data.tokens));
+    },
+    onError,
+  );
+}
+
+// ============================================================================
+// Admin screen (`access-admin`)
+// ============================================================================
+
+function adminCall(name, args, onSuccess, onError) {
+  runServer(
+    name,
+    [credentialArg()].concat(args),
+    function (data) {
+      onSuccess(decodeAdminConfig(data));
+    },
+    onError,
+  );
+}
+
+export function adminGetConfig(onSuccess, onError) {
+  adminCall("git_admin_get_config", [], onSuccess, onError);
+}
+
+export function adminSaveUser(user, invite, onSuccess, onError) {
+  const repos = {};
+  user.repos.toArray().forEach(function (entry) {
+    repos[entry[0]] = entry[1];
+  });
+  const json = JSON.stringify({
+    email: user.email,
+    role: user.role,
+    can_create_repos: user.can_create_repos,
+    disabled: user.disabled,
+    repos: repos,
+    note: user.note,
+  });
+  adminCall("git_admin_save_user", [json, Boolean(invite)], onSuccess, onError);
+}
+
+export function adminDeleteUser(email, onSuccess, onError) {
+  adminCall("git_admin_delete_user", [email], onSuccess, onError);
+}
+
+export function adminSaveRepoPolicy(repo, visibility, onSuccess, onError) {
+  adminCall("git_admin_save_repo_policy", [repo, visibility], onSuccess, onError);
+}
+
+export function adminSaveSettings(settings, onSuccess, onError) {
+  const json = JSON.stringify({
+    require_token_for_http_write: settings.require_token_for_http_write,
+    login_code_enabled: settings.login_code_enabled,
+    allow_user_tokens: settings.allow_user_tokens,
+    session_hours: settings.session_hours,
+    max_token_days: settings.max_token_days,
+    read_only: settings.read_only,
+  });
+  adminCall("git_admin_save_settings", [json], onSuccess, onError);
+}
+
+export function adminIssueToken(email, label, days, onSuccess, onError) {
+  adminCall("git_admin_issue_token", [email, label, days > 0 ? days : null], onSuccess, onError);
+}
+
+export function adminRevokeToken(tokenId, onSuccess, onError) {
+  adminCall("git_admin_revoke_token", [tokenId], onSuccess, onError);
+}
+
+export function adminSaveBranchProtection(repo, rules, onSuccess, onError) {
+  const json = JSON.stringify(
+    rules.toArray().map(function (r) {
+      return {
+        pattern: r.pattern,
+        allow_force_push: r.allow_force_push,
+        allow_deletion: r.allow_deletion,
+        restrict_push: r.restrict_push,
+        allowed_pushers: r.allowed_pushers.toArray(),
+        enforce_admins: r.enforce_admins,
+      };
+    }),
+  );
+  adminCall("git_admin_save_branch_protection", [repo, json], onSuccess, onError);
+}
+
+export function adminSetUserSuspended(email, suspended, onSuccess, onError) {
+  adminCall("git_admin_set_user_suspended", [email, Boolean(suspended)], onSuccess, onError);
+}
+
+export function adminRevokeUserCredentials(email, onSuccess, onError) {
+  adminCall("git_admin_revoke_user_credentials", [email], onSuccess, onError);
+}
+
+// ============================================================================
+// Forks (`repo-api.create-fork`)
+// ============================================================================
+
+export function createFork(repo, onSuccess, onError) {
+  runServer(
+    "git_create_fork",
+    [credentialArg(), repo],
+    function (data) {
+      onSuccess(new ForkResult(String(data.repo || repo), String(data.branch || ""), String(data.message || "")));
+    },
+    onError,
+  );
+}
+
+/// `window.confirm` (true where dialogs are unavailable).
+export function confirmAction(message) {
+  try {
+    if (typeof window !== "undefined" && typeof window.confirm === "function") {
+      return Boolean(window.confirm(message));
+    }
+  } catch (_e) {
+    // ignore
+  }
+  return true;
 }

@@ -172,6 +172,7 @@ Delta application (`apply_git_delta`) and the bundle storage format are implemen
 | Variable | Required | Default | Description |
 | :--- | :---: | :---: | :--- |
 | **`GAS_GIT_TIMEOUT`** | Optional | `300` (sec) | HTTP timeout in seconds. Increase with `export GAS_GIT_TIMEOUT=600`; `0` or negative disables it. |
+| **`GAS_GIT_ACCESS_TOKEN`** | Optional | None | Server access token (`gast_…`, issued in the Web UI); also `git config remote.<name>.gasAccessToken` / `git config gas.accessToken`. Sent as the `access_token` query parameter and used by the server's per-repository access control ([ACCESS_CONTROL.md](ACCESS_CONTROL.md), Japanese). |
 | **`GAS_GIT_TOKEN`** | Optional | None | OAuth 2.0 Bearer token (e.g. `gcloud auth print-access-token`). If unset, the helper tries anonymous access, cached credentials, `~/.clasprc.json`, then an interactive prompt. |
 | **`GAS_GIT_COOKIE`** | Optional | None | Browser session cookie (`SID=...; HSID=...`) as an alternative to a token. |
 | **`GAS_GIT_CHUNK_OBJECTS`** | Optional | `2500` | Max objects per push chunk |

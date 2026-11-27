@@ -8,6 +8,7 @@
 //// with `window.caches` and `localStorage` fallback in `gas_git_ffi.mjs`)
 //// without holding cache dictionaries in memory inside `Model`.
 
+import gas_git_ui/access
 import gas_git_ui/api
 import gas_git_ui/components/commit_view
 import gas_git_ui/components/header
@@ -25,7 +26,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/string
 import lustre/attribute
 import lustre/effect.{type Effect}
-import lustre/element.{type Element}
+import lustre/element.{type Element, text}
 import lustre/element/html
 import lustre/event
 
@@ -36,6 +37,8 @@ import lustre/event
 pub type ViewMode {
   ViewOverview
   ViewCommits(project_name: String)
+  ViewAccount
+  ViewAdmin
 }
 
 pub type Model {
@@ -61,10 +64,17 @@ pub type Model {
     is_loading: Bool,
     message: Option(String),
     error: Option(String),
+    access: access.Model,
+    fork: Option(types.ForkResult),
   )
 }
 
 pub type Msg {
+  AccessMsg(access.Msg)
+  CreateFork(String)
+  ForkCreated(Result(types.ForkResult, String))
+  OpenAccount
+  OpenAdmin
   ServerStateReceived(Result(ServerState, String))
   UpdateNewRepoName(String)
   UpdateNewRepoDescription(String)
@@ -91,6 +101,7 @@ pub type Msg {
 // ============================================================================
 
 pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
+  let #(access_model, access_effect) = access.init()
   let initial_model =
     Model(
       drive_folder_configured: False,
@@ -114,12 +125,73 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       is_loading: True,
       message: None,
       error: None,
+      access: access_model,
+      fork: None,
     )
-  #(initial_model, api.load_initial_state(ServerStateReceived))
+  #(
+    initial_model,
+    effect.batch([
+      api.load_initial_state(ServerStateReceived),
+      effect.map(access_effect, AccessMsg),
+    ]),
+  )
 }
 
 pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
   case msg {
+    AccessMsg(inner) -> {
+      let #(access_model, access_effect, outcome) =
+        access.update(model.access, inner)
+      let next = Model(..model, access: access_model)
+      let mapped = effect.map(access_effect, AccessMsg)
+      case outcome {
+        access.Unchanged -> #(next, mapped)
+        // A different caller: drop everything shown for the previous one before reloading.
+        access.ViewerChanged -> #(
+          Model(
+            ..next,
+            repositories: [],
+            selected_project: None,
+            fork: None,
+            view_mode: ViewOverview,
+            active_commits: None,
+            selected_commit_oid: None,
+            active_commit_detail: None,
+            is_loading: True,
+          ),
+          effect.batch([mapped, api.fetch_repositories(ServerStateReceived)]),
+        )
+      }
+    }
+
+    CreateFork(repo) -> #(
+      Model(..model, is_loading: True, message: None, error: None),
+      api.create_fork(repo, ForkCreated),
+    )
+
+    ForkCreated(Ok(fork)) -> #(
+      Model(..model, fork: Some(fork), selected_project: None),
+      api.fetch_repositories(ServerStateReceived),
+    )
+
+    ForkCreated(Error(err)) -> #(
+      Model(..model, is_loading: False, error: Some(err)),
+      effect.none(),
+    )
+
+    OpenAccount -> #(
+      Model(..model, view_mode: ViewAccount),
+      effect.map(access.load_account(), AccessMsg),
+    )
+
+    OpenAdmin -> #(
+      Model(..model, view_mode: ViewAdmin),
+      effect.batch([
+        effect.map(access.load_admin(), AccessMsg),
+        api.fetch_repositories(ServerStateReceived),
+      ]),
+    )
+
     ServerStateReceived(Ok(state)) -> {
       let next_selected = case types.non_empty_option(state.selected_project) {
         Some(sel) -> Some(sel)
@@ -146,6 +218,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
           is_loading: False,
           message: types.non_empty_option(state.message),
           error: types.non_empty_option(state.error),
+          access: access.set_viewer(model.access, state.viewer),
         )
       #(next_model, effect.none())
     }
@@ -171,9 +244,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
         "" -> #(
           Model(
             ..model,
-            error: Some(
-              "プロジェクト名を入力してください (Repository name is required)",
-            ),
+            error: Some("プロジェクト名を入力してください (Repository name is required)"),
           ),
           effect.none(),
         )
@@ -219,12 +290,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
         is_loading: True,
         error: None,
       ),
-      api.fetch_repo_commits(
-        project_name,
-        head_oid,
-        False,
-        RepoCommitsReceived,
-      ),
+      api.fetch_repo_commits(project_name, head_oid, False, RepoCommitsReceived),
     )
 
     RepoCommitsReceived(Ok(repo_commits)) -> {
@@ -283,10 +349,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       api.fetch_repo_commits(project_name, head_oid, True, RepoCommitsReceived),
     )
 
-    SwitchHistoryTab(tab) -> #(
-      Model(..model, history_tab: tab),
-      effect.none(),
-    )
+    SwitchHistoryTab(tab) -> #(Model(..model, history_tab: tab), effect.none())
 
     SelectCommitPage(page) -> #(
       Model(..model, commit_page: int.max(1, page)),
@@ -296,7 +359,7 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
     SelectCommitForInspection(commit_oid) -> {
       let project_name = case model.view_mode {
         ViewCommits(proj) -> proj
-        ViewOverview -> ""
+        _ -> ""
       }
       case project_name {
         "" -> #(model, effect.none())
@@ -390,15 +453,38 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
 }
 
 pub fn view(model: Model) -> Element(Msg) {
+  let viewer = model.access.viewer
   html.div([attribute.id("gas-git-web-ui")], [
     header.view_header(
+      viewer.is_admin,
       model.drive_folder_configured,
       model.drive_folder_id,
       model.drive_folder_url,
     ),
+    access.view_status(
+      model.access,
+      AccessMsg,
+      OpenAccount,
+      OpenAdmin,
+      BackToOverview,
+    ),
     header.view_banners(model.is_loading, model.message, model.error),
     html.hr([]),
     case model.view_mode {
+      ViewAccount ->
+        element.map(
+          access.view_account(model.access, model.base_url),
+          AccessMsg,
+        )
+      ViewAdmin ->
+        element.map(
+          access.view_admin(
+            model.access,
+            list.map(model.repositories, fn(r) { r.name }),
+            model.base_url,
+          ),
+          AccessMsg,
+        )
       ViewCommits(_) -> {
         case model.active_commits {
           Some(repo_commits) ->
@@ -441,24 +527,54 @@ pub fn view(model: Model) -> Element(Msg) {
       }
       ViewOverview ->
         html.div([], [
-          repo_form.view_create_repository_form(
-            model.base_url,
-            model.new_repo_name,
-            model.new_repo_description,
-            model.is_loading,
-            UpdateNewRepoName,
-            UpdateNewRepoDescription,
-            SubmitCreateRepo,
-          ),
-          html.hr([]),
+          case viewer.can_create_repos {
+            True ->
+              html.div([], [
+                repo_form.view_create_repository_form(
+                  model.base_url,
+                  model.new_repo_name,
+                  model.new_repo_description,
+                  model.is_loading,
+                  UpdateNewRepoName,
+                  UpdateNewRepoDescription,
+                  SubmitCreateRepo,
+                ),
+                html.hr([]),
+              ])
+            False -> element.text("")
+          },
           repo_list.view_repositories_table(
             model.base_url,
             model.repositories,
+            fn(name) { types.permission_of(viewer, name) },
             model.is_loading,
             RefreshRepositories,
             SelectProject,
             OpenProjectCommits,
+            CreateFork,
           ),
+          case model.fork {
+            Some(fork) ->
+              html.section([], [
+                html.hr([]),
+                html.h2([], [text("Fork — " <> fork.repo <> ".git")]),
+                html.p([], [
+                  text(fork.message <> " ブランチ: "),
+                  html.code([], [text(fork.branch)]),
+                ]),
+                html.p([], [
+                  text(
+                    "fork はこのリポジトリの中の、あなた専用のブランチ領域です (Drive の容量は push した分だけ)。ここには自由に push・force push できます。本体への取り込みは、書き込み権限のある人が merge して push します。",
+                  ),
+                ]),
+                html.pre([], [
+                  html.code([], [
+                    text(types.fork_commands(model.base_url, fork)),
+                  ]),
+                ]),
+              ])
+            None -> text("")
+          },
           quick_setup.view_quick_setup(model.base_url, model.selected_project),
         ])
     },

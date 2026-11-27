@@ -228,6 +228,8 @@ pub struct GasGitPostEnvelope {
     pub description: Option<String>,
     pub encoding: Option<String>,
     pub body_base64: Option<String>,
+    /// Access token (`gast_…`) or login session (`gass_…`) of the caller (see `gas_git_auth::Access`).
+    pub access_token: Option<String>,
 }
 
 /// JSON response envelope returned when `format=json` is requested.
