@@ -9,7 +9,7 @@ Rust (`wasm32-wasip2` WebAssembly Component) を Google Apps Script (GAS) の V8
 
 - **`gitoxide` (`gix-*`) を用いた GAS Git Smart HTTP v1 サーバー実装** (`/<project_name>.git` の URL パスルーティング対応)
 - **Google Drive (`DriveApp`) をデフォルトストレージとした複数 Git リポジトリ管理** (`GIT_DRIVE_FOLDER_ID` 内に複数の `<project_name>.git` を格納)
-- **GAS オーバーヘッドを極小化する高速化実装** (オブジェクトの一括バンドル保存による Drive API 呼び出し回数削減、Wasm リニアメモリ内での純粋 Rust Base64 処理、Release + LTO 最適化コンパイル)
+- **GAS オーバーヘッドを極小化する高速化実装** (packfile での保存による Drive API 呼び出し回数と容量の削減、Wasm リニアメモリ内での純粋 Rust Base64 処理、Release + LTO 最適化コンパイル)
 - **Gleam + Lustre (MVU) によるブラウザ Web UI** (`web/src/gas_git_ui/`)
 - **Python 製クライアントヘルパー `git-remote-gas`** (`gas::` プレフィックス)
 
@@ -86,6 +86,7 @@ appsscript.json ──► dist/appsscript.json ───────────
 | `wasi_showcase_example` | スクリプトプロパティ（秘密情報を含み得る）の値をログに出さない |
 | `git-remote-gas` | Bearer トークン / Cookie はリダイレクト先が設定したオリジンか `https://*.google.com` の場合のみ送信（Cookie は `https://*.googleusercontent.com` にも送信）。任意ホストや平文 HTTP への漏洩を防止。認証キャッシュは最初から `0600` で作成 |
 
+| オブジェクトのキャッシュ | CacheService のキーをリポジトリの Drive フォルダー ID で分ける（`gobj2:<folder_id>:<oid>`）。別のリポジトリや、削除後に同じ名前で作り直したリポジトリから、キャッシュ経由で他のオブジェクトが見えない |
 | ブランチ保護 / fork | receive-pack で ref ごとに判定（早送りかどうかは祖先を辿って確認）。拒否した ref は `ng` で報告。既定ブランチ（HEAD）の削除は常に拒否 |
 | アクセス制御 | 全ルート（Git Smart HTTP・`?action=` API・コミットブラウザ・Web UI の初期状態・`google.script.run` の全関数）で呼び出し元を識別し、リポジトリごとの read / write を確認。読めないリポジトリは「存在しない」と同じ応答。詳細は [ACCESS_CONTROL.md](ACCESS_CONTROL.md) |
 | `google.script.run` | 訪問者が任意のグローバル関数を呼べるため、エディタ用の `git_init_repo` / `git_issue_owner_token` と GAS API サンプルは Google セッションのオーナー以外を拒否（以前は誰でもリポジトリを作成できた） |
@@ -96,11 +97,12 @@ Web アプリは `appsscript.json` で `"access": "MYSELF"` としているた�
 
 ## GAS 上のオーバーヘッドを削減する主な最適化
 
-1. **Google Drive API 呼び出しの一括バンドル化**:
-   - 本物の Git のように「Git オブジェクト 1 個ごとに `DriveApp.createFile` を 1 回呼ぶ」方式は採りません。push された PACK のオブジェクト群を種類別に `bundle_commit_<pack-sha1>.json`（Commit / Tag）、`bundle_meta_<pack-sha1>.json`（Tree と Blob サイズ表）、`bundle_blob_<pack-sha1>.json`（Blob）へまとめて保存します。各種別は 4 MB ごとに `_1`, `_2`, … へ分割されます。
-   - Drive への書き込み回数はオブジェクト数ではなくバンドル数（通常は数回）で決まるので、数百オブジェクトの push でもタイムアウトやレート制限にかかりにくくなります。
-   - 種別ごとに分けているため、コミット履歴の表示は `bundle_commit` だけ、ディレクトリ一覧は `bundle_meta` まで読めば済みます。Blob バンドルは中身が必要なときだけ開きます。
-   - 各オブジェクトは 128 バイト以上で圧縮が効く場合に `z:<非圧縮サイズ>:<Base64>` として zlib 圧縮されます。
+1. **packfile による保存 (Drive API 呼び出しと容量の削減)**:
+   - 本物の Git のように「Git オブジェクト 1 個ごとに `DriveApp.createFile` を 1 回呼ぶ」方式は採りません。push された PACK を種類別の packfile（`pack-<pack-sha1>-commit.pack` / `-tree.pack` / `-blob.pack`）と索引 `pack-<pack-sha1>.idx` にして保存します。
+   - Drive への書き込みは push 1 回（`git-remote-gas` の分割 push ではチャンク 1 つ）あたり最大 4 ファイルで、オブジェクト数に依存しません。
+   - クライアントが送った差分（delta）をそのまま保存するので、Git 本来の packfile と同程度の容量に収まります。以前の形式（オブジェクトごとに zlib 圧縮し Base64 で JSON に入れる）は差分を捨てていたため、このリポジトリの履歴では約 4 分の 1（3.1 MB → 785 KB、既定の分割設定で push した場合）になりました。差分は分割 push のチャンク（既定 2,500 オブジェクト・5 MB）の中でだけ効くため、履歴全体を 1 つの packfile にした `git gc` 後のサイズよりは大きくなります。
+   - バイナリーは Latin-1 の文字列として保存します（Base64 より 25% 小さく、読み書きの速さは同程度。GAS 上で計測）。
+   - 種別ごとに分けているため、コミット履歴の表示はコミットの packfile だけ、ディレクトリ一覧は Tree の packfile と索引まで読めば済みます。Blob の packfile は中身が必要なときだけ開きます。
    - 保存形式とキャッシュの詳細は [`GAS_GIT_SERVER_JA.md` の 1.2〜1.4](GAS_GIT_SERVER_JA.md#12-google-drive-上の保存形式) を参照してください。
 2. **純粋 Rust によるリニアメモリ内 Base64 処理**:
    - `gas:utilities` 経由のホスト（JS）呼び出しや `Array.from` によるヒープアロケーションを排除し、Wasm リニアメモリ内の `base64::engine::general_purpose::STANDARD` で高速処理します。

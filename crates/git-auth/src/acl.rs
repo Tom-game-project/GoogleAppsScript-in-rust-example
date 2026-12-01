@@ -178,6 +178,26 @@ impl Acl {
         Ok(())
     }
 
+    /// Forget a deleted repository: its visibility / branch protection and every user's grant on it, so a
+    /// repository later created under the same name starts private with no grants. Returns the users changed.
+    pub fn forget_repo(&mut self, repo: &str, now_ms: i64) -> Result<Vec<String>, String> {
+        self.save_repo_policy(repo, RepoPolicy::default())?;
+        let affected: Vec<UserRecord> = self
+            .users
+            .values()
+            .filter(|u| u.repos.contains_key(repo))
+            .cloned()
+            .collect();
+        let mut emails = Vec::new();
+        for mut user in affected {
+            user.repos.remove(repo);
+            user.updated_at_ms = now_ms;
+            emails.push(user.email.clone());
+            self.save_user(user)?;
+        }
+        Ok(emails)
+    }
+
     pub fn save_settings(&mut self, settings: Settings) -> Result<(), String> {
         let settings = settings.normalized();
         let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;

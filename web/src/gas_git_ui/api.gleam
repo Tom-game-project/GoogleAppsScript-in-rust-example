@@ -442,3 +442,23 @@ pub fn confirm(message: String, on_yes: msg) -> Effect(msg) {
     }
   })
 }
+
+@external(javascript, "./gas_git_ffi.mjs", "deleteRepository")
+fn ffi_delete_repository(
+  repo: String,
+  confirm_name: String,
+  on_success: fn(ServerState) -> Nil,
+  on_error: fn(String) -> Nil,
+) -> Nil
+
+/// Delete a repository (administrators only; `confirm_name` must repeat its name).
+pub fn delete_repository(
+  repo: String,
+  confirm_name: String,
+  to_msg: fn(Result(ServerState, String)) -> msg,
+) -> Effect(msg) {
+  call(
+    fn(ok, err) { ffi_delete_repository(repo, confirm_name, ok, err) },
+    to_msg,
+  )
+}

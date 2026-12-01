@@ -154,9 +154,25 @@ def main():
         rc, out = git("push", "-q", "origin", "main", token=writer, cwd=work)
         check("pushes work again after read-only mode", rc == 0, out)
 
+        # Delete and re-push (the migration path): the old objects must not leak into the new repository.
+        res = owner("git_delete_repo", "alpha", "alpha")
+        check("owner deletes alpha", res.get("ok") is True, res)
+        rc, out = git("ls-remote", url, token=writer)
+        check("deleted repository is gone", rc != 0, out)
+        owner("git_create_repo", "alpha", None)
+        rc, out = git("ls-remote", url, token=writer)
+        check("re-created repository is empty and writer lost access", rc != 0 and "not found, or you do not have access" in out, out)
+        owner("git_admin_save_user", json.dumps({"email": "writer@gmail.com", "repos": {"alpha": "write"}}), False)
+        rc, out = git("push", "-q", "origin", "--all", token=writer, cwd=work)
+        check("re-push all branches into the re-created repository", rc == 0, out)
+        fresh = tmp / "fresh"
+        rc, out = git("clone", "-q", url, str(fresh), token=writer)
+        check("clone after re-push has the same history",
+              rc == 0 and git("rev-parse", "HEAD", cwd=fresh)[1].strip() == git("rev-parse", "main", cwd=work)[1].strip(), out)
+
         audit = owner("git_admin_get_config")["audit"]
         actions = {a["action"] for a in audit}
-        check("audit records protection / fork / suspend / revoke", {"repo.protection", "repo.fork", "user.suspend", "user.revoke"} <= actions, actions)
+        check("audit records protection / fork / suspend / revoke / delete", {"repo.protection", "repo.fork", "user.suspend", "user.revoke", "repo.delete"} <= actions, actions)
     finally:
         server.terminate()
     print("\nBRANCH/FORK ALL PASSED" if failures == 0 else f"\n{failures} BRANCH/FORK FAILED")

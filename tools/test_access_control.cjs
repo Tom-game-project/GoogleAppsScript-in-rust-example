@@ -5,7 +5,9 @@
 //   OUT_DIR=<dir> node tools/test_access_control.cjs <root> serve <port>
 //       serve doGet / doPost over HTTP for git-remote-gas (writes writer / reader tokens to <dir>/tokens.json):
 //       git clone gas::http://127.0.0.1:<port>/macros/s/TEST/exec/alpha.git with GAS_GIT_ACCESS_TOKEN set;
-//       `POST /__call/<global>?as=<email>` calls a GAS global (tools/test_branch_protection.py uses it)
+//       `POST /__call/<global>?as=<email>` calls a GAS global (tools/test_branch_protection.py uses it);
+//       `GET /__drive` lists the Drive files and `POST /__clear_cache` empties CacheService
+//       (tools/test_pack_storage.py uses them)
 "use strict";
 const vm = require("vm");
 const fs = require("fs");
@@ -22,8 +24,21 @@ const S = { active: OWNER, props: { GIT_DRIVE_FOLDER_ID: "root" }, cache: new Ma
 // ---------------------------------------------------------------- Drive
 let nextId = 1;
 const nodes = new Map();
-function mkNode(kind, name, parent, content) {
-  const n = { id: kind === "root" ? "root" : "id" + nextId++, kind, name, parent, children: [], content: content || "", trashed: false, desc: "", updated: new Date() };
+// File contents are bytes, read and written through a charset like GAS (default UTF-8; "ISO-8859-1" maps each
+// byte to one character, and a character it cannot encode becomes "?", as in Java).
+function toCharset(cs) {
+  const c = String(cs || "UTF-8").toUpperCase();
+  if (c === "UTF-8") return "utf8";
+  if (c === "ISO-8859-1") return "latin1";
+  throw new Error("Drive stub: unsupported charset " + cs);
+}
+function encodeString(s, cs) {
+  const enc = toCharset(cs);
+  return Buffer.from(enc === "latin1" ? String(s).replace(/[^\u0000-\u00ff]/g, "?") : String(s), enc);
+}
+function mkNode(kind, name, parent, content, mime) {
+  const n = { id: kind === "root" ? "root" : "id" + nextId++, kind, name, parent, children: [], data: Buffer.isBuffer(content) ? content : Buffer.from(content || "", "utf8"), mime: mime || "text/plain", trashed: false, desc: "", updated: new Date() };
+  Object.defineProperty(n, "content", { get: () => n.data.toString("utf8") });
   nodes.set(n.id, n);
   if (parent) parent.children.push(n);
   return n;
@@ -33,15 +48,22 @@ function iter(list) {
   let i = 0;
   return { hasNext: () => i < list.length, next: () => list[i++], getContinuationToken: () => "" };
 }
-function blobOf(n) {
-  return {
-    getDataAsString: () => n.content,
-    getBytes: () => Array.from(Buffer.from(n.content, "utf8")),
-    getContentType: () => "text/plain",
-    getName: () => n.name,
-    setDataFromString(s) { n.content = s; return this; },
+// A detached blob (Utilities.newBlob / file.getBlob()): a copy of the bytes, like GAS.
+function newBlob(data, contentType, name) {
+  const b = { data: Buffer.isBuffer(data) ? Buffer.from(data) : encodeString(data || "", "UTF-8"), type: contentType || null, name: name || null };
+  const o = {
+    getDataAsString: (cs) => b.data.toString(toCharset(cs)),
+    getBytes: () => Array.from(b.data).map((x) => (x > 127 ? x - 256 : x)),
+    getContentType: () => b.type,
+    getName: () => b.name,
+    setDataFromString(s, cs) { b.data = encodeString(s, cs); return o; },
+    setContentType(t) { b.type = t; return o; },
+    setName(nm) { b.name = nm; return o; },
+    _bytes: () => b.data,
   };
+  return o;
 }
+const blobOf = (n) => newBlob(n.data, n.mime, n.name);
 function wrap(n) {
   if (!n) return null;
   const isFolder = n.kind !== "file";
@@ -55,8 +77,8 @@ function wrap(n) {
     getDateCreated: () => n.updated,
     isTrashed: () => n.trashed,
     setTrashed(t) { n.trashed = t; return o; },
-    getSize: () => n.content.length,
-    getMimeType: () => "text/plain",
+    getSize: () => n.data.length,
+    getMimeType: () => n.mime,
   };
   if (isFolder) {
     Object.assign(o, {
@@ -65,13 +87,13 @@ function wrap(n) {
       getFiles: () => iter(n.children.filter((c) => c.kind === "file").map(wrap)),
       getFilesByName: (name) => iter(n.children.filter((c) => c.kind === "file" && c.name === name).map(wrap)),
       createFolder: (name) => wrap(mkNode("folder", name, n)),
-      createFile: (a, b) => (typeof a === "string" ? wrap(mkNode("file", a, n, b)) : wrap(mkNode("file", a.getName(), n, a.getDataAsString()))),
+      createFile: (a, b, mime) => (typeof a === "string" ? wrap(mkNode("file", a, n, b, mime)) : wrap(mkNode("file", a.getName(), n, Buffer.from(a._bytes()), a.getContentType() || "application/octet-stream"))),
     });
   } else {
     Object.assign(o, {
       getBlob: () => blobOf(n),
       getAs: () => blobOf(n),
-      setContent(c) { n.content = c; n.updated = new Date(); return o; },
+      setContent(c) { n.data = encodeString(c, "UTF-8"); n.updated = new Date(); return o; },
     });
   }
   return new Proxy(o, { get: (t, k) => (k in t ? t[k] : k === "then" ? undefined : () => { throw new Error("Drive stub: missing " + String(k)); }) });
@@ -129,6 +151,7 @@ const ctx = {
     Charset: { UTF_8: "utf8", US_ASCII: "ascii" },
     computeDigest: (alg, v) => Array.from(crypto.createHash(alg).update(typeof v === "string" ? Buffer.from(v, "utf8") : Buffer.from(v.map((b) => b & 255))).digest()).map((b) => (b > 127 ? b - 256 : b)),
     getUuid: () => crypto.randomUUID(),
+    newBlob,
     base64Encode: (v) => Buffer.from(typeof v === "string" ? v : v.map((b) => b & 255)).toString("base64"),
     base64Decode: (s) => Array.from(Buffer.from(s, "base64")).map((b) => (b > 127 ? b - 256 : b)),
     formatDate: (d) => d.toISOString(),
@@ -303,6 +326,35 @@ function main() {
   const ownerTok = ctx.git_issue_owner_token("cli").match(/gast_\S+/)[0];
   check("strict mode: owner token pushes", advertised(infoRefs("alpha", "git-receive-pack", ownerTok)));
 
+  // --- repository deletion
+  as(OWNER);
+  ctx.git_admin_save_settings(null, JSON.stringify({}));
+  check("create doomed", J(ctx.git_create_repo(null, "doomed", null)).ok);
+  ctx.git_admin_save_user(null, JSON.stringify({ email: "erin@gmail.com", repos: { doomed: "write", beta: "write" } }), false);
+  ctx.git_admin_save_repo_policy(null, "doomed", "public");
+  ctx.git_admin_save_branch_protection(null, "doomed", JSON.stringify([{ pattern: "main" }]));
+  const doomedFolder = [...nodes.values()].find((n) => n.name === "doomed.git" && !n.trashed);
+  as("");
+  check("anonymous cannot delete", /Permission denied/.test(J(ctx.git_delete_repo(null, "doomed", "doomed")).error));
+  check("forged token cannot delete", /Permission denied/.test(J(ctx.git_delete_repo(ownerTok.replace(/.$/, "0"), "doomed", "doomed")).error || ""));
+  as(OWNER);
+  check("wrong confirmation refused", /Type the repository name/.test(J(ctx.git_delete_repo(null, "doomed", "doome")).error));
+  check("still there after refusal", !doomedFolder.trashed);
+  const del = J(ctx.git_delete_repo(null, "doomed", "doomed.git"));
+  check("owner deletes with confirmation", del.ok && !del.repositories.some((r) => r.name === "doomed") && /deleted/.test(del.message), del);
+  check("Drive folder moved to trash", doomedFolder.trashed === true);
+  cfg = J(ctx.git_admin_get_config(null));
+  const erin = cfg.users.find((u) => u.email === "erin@gmail.com");
+  check("grants on the deleted repo removed, others kept", !("doomed" in erin.repos) && erin.repos.beta === "write", erin.repos);
+  check("visibility / protection removed", !("doomed" in cfg.repo_policies) && !(cfg.branch_protection || {}).doomed);
+  check("repo-exists cache dropped", ![...S.cache.keys()].some((k) => k.endsWith(":doomed") && k.startsWith("grepo_exists")));
+  check("clone of deleted repo refused", /^ERR /.test(infoRefs("doomed", "git-upload-pack", ownerTok)));
+  const again = J(ctx.git_create_repo(null, "doomed", null));
+  const newFolder = [...nodes.values()].find((n) => n.name === "doomed.git" && !n.trashed);
+  check("re-created repo is new, empty and private", again.ok && newFolder && newFolder.id !== doomedFolder.id && !("doomed" in J(ctx.git_admin_get_config(null)).repo_policies));
+  check("object cache keys are namespaced by repository folder", ![...S.cache.keys()].some((k) => k.startsWith("gobj:")));
+  check("audit records deletion", J(ctx.git_admin_get_config(null)).audit.some((a) => a.action === "repo.delete"));
+
   const audit = J(ctx.git_admin_get_config(null)).audit;
   check("audit log records changes", audit.length > 5 && audit.some((a) => a.action === "user.delete") && audit.some((a) => a.action === "login"), audit.slice(0, 3));
 
@@ -331,6 +383,16 @@ function serve(port) {
     req.on("end", () => {
       // Test-only control endpoint: `POST /__call/<global>?as=<google-session-email>` with a JSON array of
       // arguments calls a GAS global as that Google-session user (the real server has no such route).
+      // Test-only: `GET /__drive` lists every Drive file (path, bytes, MIME type, trashed).
+      if (u.pathname === "/__drive") {
+        const pathOf = (x) => (x.parent && x.parent.kind !== "root" ? pathOf(x.parent) + "/" : "") + x.name;
+        const files = [...nodes.values()].filter((x) => x.kind === "file").map((x) => ({ path: pathOf(x), size: x.data.length, mime: x.mime, trashed: (function t(y) { return !!y && (y.trashed || t(y.parent)); })(x) }));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(files));
+        return;
+      }
+      // Test-only: `POST /__clear_cache` empties CacheService (the next request reads Drive).
+      if (u.pathname === "/__clear_cache") { S.cache.clear(); res.writeHead(200); res.end("ok"); return; }
       const call = u.pathname.match(/^\/__call\/(\w+)$/);
       if (call) {
         const prev = S.active;
@@ -352,7 +414,7 @@ function serve(port) {
   }).listen(port, () => console.log("listening " + port));
 }
 
-module.exports = { ctx, S, as, J, OWNER };
+module.exports = { ctx, S, as, J, OWNER, nodes };
 
 // jco instantiates the core module asynchronously ($init): wait for it.
 if (require.main === module) setTimeout(() => {

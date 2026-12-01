@@ -477,11 +477,12 @@ setup:
 
 # Access control end to end on the built component (Node, in-memory GAS stand-ins): callers, permissions,
 # tokens, login codes, the admin rules, the Web UI (compiled Gleam modules) driven against it, and branch
-# protection / forks / revocation with real `git push` through git-remote-gas.
+# protection / forks / revocation and the pack storage with real `git push` / `git clone` through git-remote-gas.
 test-access: build-pack
 	node tools/test_access_control.cjs $(CURDIR)
 	node tools/test_web_ui_access.mjs $(CURDIR)
 	python3 tools/test_branch_protection.py
+	python3 tools/test_pack_storage.py
 	node tools/test_bigint_boundary.cjs $(CURDIR)
 
 # Remove all build outputs (dist, target, web/build)

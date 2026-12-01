@@ -39,7 +39,7 @@ GAS の `doGet` / `doPost` はテキストしか返せないため、Git のバ�
 本サーバーは **Google Drive (`DriveApp`) への保存をデフォルト** としています。
 スクリプトプロパティ **`GIT_DRIVE_FOLDER_ID`** に登録した Google Drive フォルダーの直下に、各 Git プロジェクトが `<project_name>.git` フォルダーとして格納されます。
 
-GAS で最もコストが高いのは Drive API の呼び出しです（1 回あたり数百 ms）。そこで、Git オブジェクトを 1 個ずつファイルにせず、**1 回の push で受け取った PACK の中身を種類別に数個の JSON ファイル（バンドル）へまとめて保存** します。
+GAS で最もコストが高いのは Drive API の呼び出しです（1 回あたり数百 ms）。そこで、Git オブジェクトを 1 個ずつファイルにせず、**1 回の push で受け取った PACK を、オブジェクトの種類ごとの packfile 3 つと索引 1 つにして保存** します（`crates/git-storage/src/pack.rs`）。
 
 ```text
 <Google Drive Folder (GIT_DRIVE_FOLDER_ID)>/
@@ -48,39 +48,38 @@ GAS で最もコストが高いのは Drive API の呼び出しです（1 回あ
 │   ├── refs.json             {"refs/heads/main": "<sha1-hex>", ...}
 │   ├── commits_cache.json    コミット一覧の永続索引（1.3 参照）
 │   └── objects/
-│       ├── bundle_commit_<pack-sha1>.json   Commit / Tag オブジェクトのみ
-│       ├── bundle_meta_<pack-sha1>.json     Tree オブジェクト + Blob のサイズ表
-│       ├── bundle_blob_<pack-sha1>.json     Blob（ファイル内容）
-│       ├── bundle_blob_<pack-sha1>_1.json   …4 MB を超えると _1, _2, … に分割
+│       ├── pack-<pack-sha1>-commit.pack   Commit / Tag
+│       ├── pack-<pack-sha1>-tree.pack     Tree
+│       ├── pack-<pack-sha1>-blob.pack     Blob（ファイル内容）
+│       ├── pack-<pack-sha1>.idx           索引（オブジェクト ID → packfile・位置・種類・サイズ）
+│       ├── packs-<sha1>.idx               複数の push の索引をまとめたもの
 │       └── ...
 ├── project-beta.git/
 └── ...
 ```
 
 - **`<pack-sha1>`**: push された PACK の末尾チェックサム (SHA-1) です。同じ PACK を再送しても同じ名前になります。
-- **バンドルの中身**: `{"<オブジェクトの sha1>": "<格納文字列>", ...}` という JSON オブジェクトです。
-- **格納文字列**: Git の loose オブジェクト形式 `<kind> <size>\0<body>` をエンコードした文字列で、次のどちらかです。
-  - `z:<非圧縮サイズ>:<Base64>`: 128 バイト以上で zlib 圧縮が効く場合。テキスト中心のリポジトリでは 5〜10 分の 1 程度になります。
-  - `<Base64>`: 上記以外（圧縮なし）。
-- **Blob のサイズ表**: `bundle_meta_*` には `"__sz__:<blob の sha1>": "<バイト数>"` というエントリも入ります。ディレクトリ一覧はファイルサイズを表示するため、この表があれば Blob バンドルを開かずに済みます。
-- **分割**: 各種別のバンドルは JSON が 4 MB に達すると分割されます。Drive の読み込みと GAS のメモリの急増を防ぐためです。
-- **旧形式との互換**: 以前の形式で保存されたファイルも読めます。`objects/` 直下の 40 桁 16 進名のファイル（オブジェクト 1 個 = ファイル 1 個）と、種別のない `bundle_*.json` です。新しく書き込むのは上記の種別付きバンドルだけです。
+- **packfile**: Git 本来の packfile 形式（`PACK` v2 ヘッダーと SHA-1 の末尾）です。クライアントが送った圧縮済みデータと差分（delta）をそのままコピーするので、再圧縮も差分の再計算もしません。Git は同じ種類のオブジェクト同士でしか差分を作らないため、種類別に分けても差分の元は同じファイルに入ります（`OFS_DELTA` の位置だけ書き直します）。`REF_DELTA`（thin pack）は復元した完全なオブジェクトとして保存するので、各 packfile は単独で読めます。
+- **種類別に分ける理由**: コミット履歴の表示はコミットの packfile だけ、ディレクトリ一覧は Tree の packfile と索引（Blob のサイズも入っています）だけで済み、Blob の packfile は中身が必要なときだけ開きます。
+- **索引**: オブジェクト ID・packfile の種類・位置・種類・サイズを、ID の順に並べたバイナリーです。オブジェクト ID は **サーバーが中身から計算した値** で、クライアントの申告は使いません。各 packfile の SHA-1 と長さも記録し、読み込み時に照合します（Drive 上で壊れた場合は、間違ったデータを返さずにエラーになります）。索引ファイル自体も末尾の SHA-1 で検証します。
+- **索引のまとめ直し**: push ごとの索引 (`pack-*.idx`) が 16 個を超えると、全部を 1 つの `packs-<sha1>.idx` にまとめ、元の索引はゴミ箱に移します。検索で読む索引ファイルの数を抑えるためです。
+- **Drive 上の表現**: バイナリーを Latin-1 (ISO-8859-1) の文字列として保存します（MIME は `application/octet-stream`）。1 バイトが 1 文字になるのでファイルサイズは元のバイト数と同じで（Base64 だと 33% 増えます）、`Blob.getDataAsString("ISO-8859-1")` で全バイト値がそのまま戻ります。GAS の `Blob.getBytes()` や `Utilities.base64Decode` は数 MB で数秒かかるため使いません。
+- **以前の形式**: pack 形式より前に作られたリポジトリのファイル（種類別の JSON バンドル `bundle_commit_*` / `bundle_meta_*` / `bundle_blob_*`、種類のない `bundle_*.json`、40 桁 16 進名のファイル）も引き続き読めます。新しく書き込むのは pack 形式だけです。逆に、pack 形式より前のサーバーは pack 形式を読めないので、デプロイをそれより前のバージョンに戻すと、pack 形式で push したリポジトリが読めなくなります。
 
 ### 1.3 読み出しとキャッシュ
 
 オブジェクトの読み出し (`GasGitStore::read_loose_object`) は、速い場所から順に探して見つかった時点で止めます。
 
 1. 同一リクエスト内のメモリ（展開済み、最大 12 MB）
-2. 同一リクエスト内のメモリ（読み込んだバンドルの圧縮文字列）
-3. GAS `CacheService`（リクエストをまたいで最大 6 時間。32 KB 以下のオブジェクトのみ）
-4. `bundle_commit_*` → `bundle_meta_*` を新しい順に 1 つずつ開く
-5. 目的が Blob と分かっている場合だけ `bundle_blob_*` を開く
+2. GAS `CacheService`（リクエストをまたいで最大 6 時間。圧縮後 32 KB 以下のオブジェクトのみ）
+3. pack 形式: 見つかるまで索引ファイルを読み（まとめた索引を先に読みます）、該当する packfile を読みます。packfile は同一リクエスト内で最大 24 MB 保持し、差分の元になったオブジェクトも最大 16 MB 保持するので、同じ差分の連鎖を何度も展開しません。
+4. 以前の形式: `bundle_commit_*` → `bundle_meta_*` を新しい順に 1 つずつ開き、目的が Blob と分かっている場合だけ `bundle_blob_*` を開きます。
 
 コミット一覧（Web UI のグラフ、`/<project>.git` の一覧）は次の順で取得します。
 
 1. `CacheService` 上の圧縮済み一覧（100 KB 制限のため最大 16 個に分割）
-2. `commits_cache.json`: コミット一覧、調査済みバンドル名、HEAD と refs の値を保存した永続索引。HEAD / refs が一致し、グラフが欠けていなければそのまま使います。
-3. 未調査のバンドルだけを走査します。200 秒を超えたら途中結果を `commits_cache.json` に保存して打ち切り、次のリクエストで続きを処理します（GAS の 6 分制限対策）。
+2. `commits_cache.json`: コミット一覧、調査済みの push（`pack:<pack-sha1>`）とバンドル名、HEAD と refs の値を保存した永続索引。HEAD / refs が一致し、グラフが欠けていなければそのまま使います。
+3. 未調査の push のコミット packfile（以前の形式ではバンドル）だけを読みます。200 秒を超えたら途中結果を `commits_cache.json` に保存して打ち切り、次のリクエストで続きを処理します（GAS の 6 分制限対策）。
 
 その他に、`CacheService` へ次の値を保存します。push 時に該当キーを無効化します。
 - リポジトリの存在
@@ -96,7 +95,7 @@ GAS で最もコストが高いのは Drive API の呼び出しです（1 回あ
    - オブジェクトを zlib で展開し、`OFS_DELTA` / `REF_DELTA` は元オブジェクトに適用して復元します。
    - 全オブジェクトの SHA-1 を再計算します。
    - 1 オブジェクトは 64 MiB までです。
-3. 1.2 の形式でバンドルを書き込み、新しいコミットを `commits_cache.json` に追記します。
+3. 1.2 の形式で packfile を書き込み、最後に索引を書き込みます（索引があれば packfile は揃っています）。新しいコミットを `commits_cache.json` に追記し、索引が 16 個を超えていればまとめ直します。
 4. ref を更新します。`git receive-pack` と同じ compare-and-swap で、ref の現在値がコマンドの旧値と一致する場合だけ書き換えます。
    - `refs/` 以外は拒否します。
    - 新しい tip オブジェクトが存在しなければ拒否します。

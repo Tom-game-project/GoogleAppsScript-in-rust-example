@@ -11,8 +11,10 @@ use gix_object::{Kind as ObjectKind, ObjectRef, WriteTo, bstr::ByteSlice};
 use gix_zlib::{Compression, Inflate, Status as ZlibStatus, stream::deflate};
 use serde::{Deserialize, Serialize};
 
+use crate::pack::{self, BaseCache, ChunkInfo, IndexEntry, PackIndex, ReceivedEntry};
 use crate::wit::gas::cache_service::gas_cache_service;
 use crate::wit::gas::drive_app::{
+    gas_blob::GasBlob,
     gas_drive_app,
     gas_file::{CreateFileInput, GasFile, GasFolder, TextFileSpec},
 };
@@ -23,9 +25,14 @@ pub const ENV_GIT_DRIVE_FOLDER_ID: &str = "GIT_DRIVE_FOLDER_ID";
 const CACHE_TTL_IMMUTABLE_SECS: i32 = 21_600; // 6 hours (maximum GAS CacheService TTL)
 const CACHE_TTL_META_SECS: i32 = 1_800; // 30 minutes for mutable metadata (invalidated on write)
 const MAX_CACHE_VALUE_BYTES: usize = 95_000; // GAS CacheService limit is 100KB per key
-const MAX_SUB_BUNDLE_JSON_BYTES: usize = 4 * 1024 * 1024; // 4 MB max per Drive bundle file to avoid DriveApp/V8 memory spikes
 const MAX_OBJECT_CACHE_BYTES: usize = 12 * 1024 * 1024; // 12 MB cap on in-memory object_cache per request
 const BLOB_SIZE_PREFIX: &str = "__sz__:";
+/// Pack storage: merge the index files once there are more than this many (a lookup reads at most this many
+/// small index files plus the merged ones).
+const MAX_UNMERGED_INDEX_FILES: usize = 16;
+/// Pack files kept in memory per request, and resolved delta bases (see `pack::BaseCache`).
+const MAX_PACK_DATA_BYTES: usize = 24 * 1024 * 1024;
+const BASE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for a single inflated Git object / delta result. Pack headers and stored `z:<len>:` prefixes are
 /// attacker- or storage-controlled, so every allocation sized from them is capped to avoid OOM traps
 /// (GAS V8 isolates have far less memory than this; legitimate pushes are chunked by `git-remote-gas`).
@@ -170,8 +177,11 @@ fn current_unix_secs() -> u64 {
         .max(0) as u64
 }
 
+/// Cache of "repository `repo` exists": the value is its Drive folder id, which also namespaces its object
+/// cache (a repository deleted and re-created under the same name gets a new folder id, so it can never see
+/// the old repository's cached objects).
 fn repo_exists_cache_key(repo: &str) -> String {
-    format!("grepo_exists_v1:{}", repo)
+    format!("grepo_exists_v2:{}", repo)
 }
 
 fn repo_meta_cache_key(repo: &str) -> String {
@@ -313,8 +323,10 @@ fn repos_list_cache_key(root_folder_id: &str) -> String {
     format!("grepos_v1:{}", root_folder_id)
 }
 
-fn git_obj_cache_key(oid_hex: &str) -> String {
-    format!("gobj:{}", oid_hex)
+/// Object cache key, namespaced by the repository's Drive folder id: objects cached for one repository are
+/// never visible to another (or to a re-created repository with the same name).
+fn git_obj_cache_key(folder_id: &str, oid_hex: &str) -> String {
+    format!("gobj2:{}:{}", folder_id, oid_hex)
 }
 
 fn cache_get(key: &str) -> Option<String> {
@@ -545,18 +557,72 @@ fn write_text_file(parent: &GasFolder, name: &str, content: &str, mime_type: &st
     }
 }
 
+/// Create a binary file (pack / index) stored as Latin-1 text (see `pack` module docs).
+fn create_latin1_file(parent: &GasFolder, name: &str, bytes: &[u8]) -> GasFile {
+    let blob = GasBlob::new()
+        .set_data_from_string(&pack::bytes_to_latin1(bytes), Some(pack::LATIN1_CHARSET))
+        .set_content_type("application/octet-stream")
+        .set_name(name);
+    parent.create_file(CreateFileInput::FromBlob(blob))
+}
+
+fn read_latin1_file(file: &GasFile) -> Result<Vec<u8>, String> {
+    let text = file.get_blob().get_data_as_string(Some(pack::LATIN1_CHARSET));
+    pack::latin1_to_bytes(&text).map_err(|e| format!("{}: {}", file.get_name(), e))
+}
+
+/// Pack storage state of one request: which index files exist / were read and where every object is.
+#[derive(Default)]
+struct PackState {
+    /// Pack files in `objects/` by name.
+    files: BTreeMap<String, GasFile>,
+    /// Index files not read yet (merged indexes are read first: `pop` takes from the end).
+    unread_indexes: Vec<(String, GasFile)>,
+    read_index_names: BTreeSet<String>,
+    /// Chunks of every index read so far; `locations[..].chunk` points here.
+    chunks: Vec<ChunkInfo>,
+    chunk_ids: BTreeMap<String, u32>,
+    locations: BTreeMap<ObjectId, IndexEntry>,
+    /// Pack bytes read this request, by `(chunk, part)`.
+    data: BTreeMap<(u32, u8), std::rc::Rc<Vec<u8>>>,
+    data_bytes: usize,
+}
+
+impl PackState {
+    fn add_index(&mut self, index: PackIndex) {
+        let remap: Vec<u32> = index
+            .chunks
+            .into_iter()
+            .map(|c| {
+                if let Some(&pos) = self.chunk_ids.get(&c.id) {
+                    return pos;
+                }
+                let pos = self.chunks.len() as u32;
+                self.chunk_ids.insert(c.id.clone(), pos);
+                self.chunks.push(c);
+                pos
+            })
+            .collect();
+        for mut e in index.entries {
+            e.chunk = remap[e.chunk as usize];
+            self.locations.entry(e.oid).or_insert(e);
+        }
+    }
+}
+
 /// Persistent Git Object and Reference Store backed by Google Drive (`DriveApp`).
 ///
 /// Optimized for Google Apps Script latency:
-/// - Batched object bundle persistence: the objects of each pushed pack are stored by type in
-///   `bundle_commit_<pack-sha1>.json`, `bundle_meta_<pack-sha1>.json` and `bundle_blob_<pack-sha1>.json`
-///   (each split every 4 MB), so the number of `DriveApp.createFile` calls depends on the number of
-///   bundles, not on the number of objects (see `write_objects_batch`).
+/// - Pack storage: each pushed pack is stored as git packfiles split by object type plus an index (see the
+///   `pack` module and `write_pack_chunk`), so history and directory browsing never read blob packs.
+///   Repositories written before pack storage keep their JSON bundles (`bundle_*.json`), which are still read.
 /// - Pure-Rust Base64: Uses `base64::engine::general_purpose::STANDARD` in Wasm linear memory
 ///   with zero JS host boundary crossing or `Array.from` heap allocation overhead.
 /// - In-memory object and ref caching: Subsequent reads within the same request are served in 0ms.
 pub struct GasGitStore {
     pub repo: String,
+    /// Drive folder id of the repository (namespace of its object cache entries).
+    folder_id: String,
     repo_folder: Option<GasFolder>,
     objects_folder: Option<GasFolder>,
     head_cache: Option<String>,
@@ -573,9 +639,34 @@ pub struct GasGitStore {
     unloaded_commit_bundles: Vec<GasFile>,
     unloaded_meta_bundles: Vec<GasFile>,
     unloaded_blob_bundles: Vec<GasFile>,
+    packs: PackState,
+    base_cache: BaseCache,
 }
 
 impl GasGitStore {
+    fn new(repo: String, folder_id: String, repo_folder: Option<GasFolder>) -> Self {
+        Self {
+            repo,
+            folder_id,
+            repo_folder,
+            objects_folder: None,
+            head_cache: None,
+            refs_cache: None,
+            object_cache: BTreeMap::new(),
+            object_cache_bytes: 0,
+            compressed_object_index: BTreeMap::new(),
+            blob_size_cache: BTreeMap::new(),
+            known_existing_objects: BTreeSet::new(),
+            catalog_loaded: false,
+            has_separated_blob_bundles: false,
+            unloaded_commit_bundles: Vec::new(),
+            unloaded_meta_bundles: Vec::new(),
+            unloaded_blob_bundles: Vec::new(),
+            packs: PackState::default(),
+            base_cache: BaseCache::new(BASE_CACHE_BYTES),
+        }
+    }
+
     /// Open an existing Git repository `<project_name>.git` inside the Google Drive root folder (`GIT_DRIVE_FOLDER_ID`).
     /// Does NOT auto-create the repository or seed an initial commit.
     ///
@@ -586,24 +677,8 @@ impl GasGitStore {
         let _root_id = get_root_drive_folder_id()?;
 
         let exists_key = repo_exists_cache_key(&normalized);
-        if cache_get(&exists_key).as_deref() == Some("1") {
-            return Ok(Self {
-                repo: normalized,
-                repo_folder: None,
-                objects_folder: None,
-                head_cache: None,
-                refs_cache: None,
-                object_cache: BTreeMap::new(),
-                object_cache_bytes: 0,
-                compressed_object_index: BTreeMap::new(),
-                blob_size_cache: BTreeMap::new(),
-                known_existing_objects: BTreeSet::new(),
-                catalog_loaded: false,
-                has_separated_blob_bundles: false,
-                unloaded_commit_bundles: Vec::new(),
-                unloaded_meta_bundles: Vec::new(),
-                unloaded_blob_bundles: Vec::new(),
-            });
+        if let Some(folder_id) = cache_get(&exists_key).filter(|v| !v.trim().is_empty()) {
+            return Ok(Self::new(normalized, folder_id.trim().to_string(), None));
         }
 
         let (_root_id, root_folder) = open_root_drive_folder()?;
@@ -618,25 +693,10 @@ impl GasGitStore {
                 )
             })?;
 
-        cache_put(&exists_key, "1", CACHE_TTL_IMMUTABLE_SECS);
+        let folder_id = repo_folder.get_id();
+        cache_put(&exists_key, &folder_id, CACHE_TTL_IMMUTABLE_SECS);
 
-        Ok(Self {
-            repo: normalized,
-            repo_folder: Some(repo_folder),
-            objects_folder: None,
-            head_cache: None,
-            refs_cache: None,
-            object_cache: BTreeMap::new(),
-            object_cache_bytes: 0,
-            compressed_object_index: BTreeMap::new(),
-            blob_size_cache: BTreeMap::new(),
-            known_existing_objects: BTreeSet::new(),
-            catalog_loaded: false,
-            has_separated_blob_bundles: false,
-            unloaded_commit_bundles: Vec::new(),
-            unloaded_meta_bundles: Vec::new(),
-            unloaded_blob_bundles: Vec::new(),
-        })
+        Ok(Self::new(normalized, folder_id, Some(repo_folder)))
     }
 
     fn with_repo_folder<R>(&mut self, f: impl FnOnce(&GasFolder) -> R) -> Result<R, String> {
@@ -766,7 +826,7 @@ impl GasGitStore {
 
         cache_put(
             &repo_exists_cache_key(&normalized),
-            "1",
+            &repo_folder.get_id(),
             CACHE_TTL_IMMUTABLE_SECS,
         );
         if let Ok(meta_json) = serde_json::to_string(&CachedRepoMeta {
@@ -787,6 +847,35 @@ impl GasGitStore {
         ));
 
         Ok(Self::summarize_folder(&normalized, &repo_folder))
+    }
+
+    /// Delete a repository: move its Drive folder (`<name>.git`, with every object, ref and fork branch) to the
+    /// Drive trash and drop its cache entries. The trash keeps it for 30 days (restorable from Drive, and still
+    /// counted against the Drive quota until emptied). Callers hold the push lock and check permissions.
+    pub fn delete_repository(project_name: &str) -> Result<String, String> {
+        let normalized = parse_project_segment(project_name)?;
+        let (root_id, root_folder) = open_root_drive_folder()?;
+        let canonical = format!("{}.git", normalized);
+        let folder = find_child_folder_by_name(&root_folder, &canonical)
+            .or_else(|| find_child_folder_by_name(&root_folder, &normalized))
+            .ok_or_else(|| format!("Repository '{}' does not exist.", canonical))?;
+        let folder_id = folder.get_id();
+        folder.set_trashed(true);
+
+        let mut keys = vec![
+            repo_exists_cache_key(&normalized),
+            repo_meta_cache_key(&normalized),
+            repo_commits_cache_key(&normalized),
+            repos_list_cache_key(&root_id),
+        ];
+        keys.extend((0..MAX_COMMITS_SHARDS).map(|i| repo_commits_chunk_key(&normalized, i)));
+        cache_remove_all(&keys);
+
+        logger::log(&format!(
+            "[gitoxide-gas] Moved repository '{}' to the Drive trash (folder_id={})",
+            canonical, folder_id
+        ));
+        Ok(folder_id)
     }
 
     /// List all Git repositories stored inside the registered Google Drive folder (`GIT_DRIVE_FOLDER_ID`).
@@ -826,7 +915,7 @@ impl GasGitStore {
 
             cache_put(
                 &repo_exists_cache_key(&project_name),
-                "1",
+                &folder.get_id(),
                 CACHE_TTL_IMMUTABLE_SECS,
             );
             repos.push(Self::summarize_folder(&project_name, &folder));
@@ -894,7 +983,7 @@ impl GasGitStore {
 
     /// Serialize any `gix_object::WriteTo` implementation into loose object format (`<kind> <size>\0<body>`),
     /// compute its SHA-1 `ObjectId` via `gix_object::compute_hash`, and persist it in the repository's Drive `objects/` folder.
-    /// Note: writes one Drive file per object (legacy layout); pushes use `write_objects_batch` instead.
+    /// Note: writes one Drive file per object (legacy layout); pushes use `write_pack_chunk` instead.
     pub fn write_object(&mut self, object: &dyn WriteTo) -> Result<ObjectId, String> {
         let mut body = Vec::with_capacity(object.size() as usize);
         object
@@ -945,7 +1034,7 @@ impl GasGitStore {
     }
 
     /// Compute SHA-1 `ObjectId` for `(kind, body)` and store the loose object inside `<repo>.git/objects/<oid>` on Google Drive.
-    /// Note: one Drive file per object (legacy layout, still readable); pushes use `write_objects_batch` instead.
+    /// Note: one Drive file per object (legacy layout, still readable); pushes use `write_pack_chunk` instead.
     pub fn write_raw_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<ObjectId, String> {
         let oid = gix_object::compute_hash(HashKind::Sha1, kind, body)
             .map_err(|e| format!("Failed to compute SHA-1 hash: {}", e))?;
@@ -974,7 +1063,7 @@ impl GasGitStore {
             }
         })?;
 
-        cache_put(&git_obj_cache_key(&oid_hex), &encoded, CACHE_TTL_IMMUTABLE_SECS);
+        cache_put(&git_obj_cache_key(&self.folder_id, &oid_hex), &encoded, CACHE_TTL_IMMUTABLE_SECS);
         self.compressed_object_index.insert(oid, encoded);
         self.cache_loose_in_memory(oid, loose_bytes);
         Ok(oid)
@@ -1052,189 +1141,272 @@ impl GasGitStore {
         }
     }
 
-    fn flush_bundle_file(
+    /// Store one received pack (see the `pack` module docs): up to three pack files split by object type and
+    /// an index built from the object ids the server computed, then merge index files if there are too many.
+    /// `objects` holds every unpacked object (commit list, `CacheService` warm-up, resolved `REF_DELTA`s).
+    pub fn write_pack_chunk(
         &mut self,
-        filename: String,
-        bundle_map: &mut BTreeMap<String, String>,
+        chunk_id: &str,
+        received: &[u8],
+        entries: &[ReceivedEntry],
+        objects: BTreeMap<ObjectId, (ObjectKind, Vec<u8>)>,
     ) -> Result<(), String> {
-        if bundle_map.is_empty() {
+        if entries.is_empty() {
             return Ok(());
         }
-        let bundle_json = serde_json::to_string(bundle_map)
-            .map_err(|e| format!("Failed to serialize object bundle {}: {}", filename, e))?;
-        bundle_map.clear();
-        self.with_objects_folder(|objects_folder| {
-            objects_folder.create_file(CreateFileInput::FromText(TextFileSpec {
-                name: filename,
-                content: bundle_json,
-                mime_type: Some("application/json".to_string()),
-            }));
-        })
-    }
+        let split = pack::split_received_pack(chunk_id, received, entries, &objects)?;
 
-    /// Persist a batch of unpacked Git objects into Google Drive using 3-tier zlib-compressed sub-bundles:
-    /// - `bundle_commit_<batch_id>.json`: `Commit` and `Tag` objects ONLY (tiny, enables sub-second commit history loading!).
-    /// - `bundle_meta_<batch_id>.json`: `Tree` objects + `__sz__:<oid>` blob byte-sizes (enables directory browsing without loading blobs!).
-    /// - `bundle_blob_<batch_id>.json`: `Blob` file contents, flushed every 4 MB while draining `objects`.
-    pub fn write_objects_batch(
-        &mut self,
-        batch_id: &str,
-        mut objects: BTreeMap<ObjectId, (ObjectKind, Vec<u8>)>,
-    ) -> Result<(), String> {
-        if objects.is_empty() {
-            return Ok(());
-        }
-
-        let mut commit_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut commit_bytes: usize = 0;
-        let mut commit_part: usize = 0;
         let mut new_commit_items: Vec<CommitItem> = Vec::new();
-        let mut commit_bundle_names: Vec<String> = Vec::new();
-
-        let mut meta_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut meta_bytes: usize = 0;
-        let mut meta_part: usize = 0;
-
-        let mut blob_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut blob_bytes: usize = 0;
-        let mut blob_part: usize = 0;
-
         let mut cache_entries: Vec<(String, String)> = Vec::new();
         let mut cache_batch_bytes: usize = 0;
-
-        while let Some((oid, (kind, body))) = objects.pop_first() {
-            self.known_existing_objects.insert(oid);
-            if kind == ObjectKind::Blob {
-                self.blob_size_cache.insert(oid, body.len());
+        for (oid, (kind, body)) in &objects {
+            self.known_existing_objects.insert(*oid);
+            if *kind == ObjectKind::Blob {
+                self.blob_size_cache.insert(*oid, body.len());
+                continue;
             }
-
-            let header = gix_object::encode::loose_header(kind, body.len() as u64);
-            let mut loose_bytes = Vec::with_capacity(header.len() + body.len());
-            loose_bytes.extend_from_slice(&header);
-            loose_bytes.extend_from_slice(&body);
-            let body_len = body.len();
-            drop(body);
-
-            if kind == ObjectKind::Commit {
-                if let Some(c_item) = parse_commit_item_from_loose(oid, &loose_bytes) {
-                    new_commit_items.push(c_item);
+            let wants_cache = cache_entries.len() < 40 && body.len() <= 65_536;
+            if *kind != ObjectKind::Commit && !wants_cache {
+                continue;
+            }
+            let header = gix_object::encode::loose_header(*kind, body.len() as u64);
+            let mut loose = Vec::with_capacity(header.len() + body.len());
+            loose.extend_from_slice(&header);
+            loose.extend_from_slice(body);
+            if *kind == ObjectKind::Commit {
+                if let Some(item) = parse_commit_item_from_loose(*oid, &loose) {
+                    new_commit_items.push(item);
                 }
             }
-            let hex = oid.to_hex().to_string();
-            let encoded = encode_stored_loose_object(&loose_bytes);
-            drop(loose_bytes);
-
-            if kind != ObjectKind::Blob {
-                self.compressed_object_index.insert(oid, encoded.clone());
-                if encoded.len() <= 32_768
-                    && cache_batch_bytes + encoded.len() <= 300_000
-                    && cache_entries.len() < 40
-                {
+            if wants_cache {
+                let encoded = encode_stored_loose_object(&loose);
+                if encoded.len() <= 32_768 && cache_batch_bytes + encoded.len() <= 300_000 {
                     cache_batch_bytes += encoded.len();
-                    cache_entries.push((git_obj_cache_key(&hex), encoded.clone()));
+                    cache_entries.push((git_obj_cache_key(&self.folder_id, &oid.to_hex().to_string()), encoded));
                 }
             }
+        }
+        drop(objects);
 
-            match kind {
-                ObjectKind::Commit | ObjectKind::Tag => {
-                    commit_bytes += hex.len() + encoded.len() + 8;
-                    commit_map.insert(hex, encoded);
-                    if commit_bytes >= MAX_SUB_BUNDLE_JSON_BYTES {
-                        let fname = if commit_part == 0 {
-                            format!("bundle_commit_{}.json", batch_id)
-                        } else {
-                            format!("bundle_commit_{}_{}.json", batch_id, commit_part)
-                        };
-                        commit_part += 1;
-                        commit_bytes = 0;
-                        commit_bundle_names.push(fname.clone());
-                        self.flush_bundle_file(fname, &mut commit_map)?;
-                    }
+        let pack::SplitPack { packs, index } = split;
+        let index_bytes = pack::encode_index(&index)?;
+        let index_name = pack::chunk_index_file_name(chunk_id);
+        let created: Vec<(String, GasFile)> = self.with_objects_folder(|folder| {
+            let mut created = Vec::new();
+            for (part, data) in packs.iter().enumerate() {
+                if let Some(data) = data {
+                    let name = pack::pack_file_name(chunk_id, part as u8);
+                    let file = create_latin1_file(folder, &name, data);
+                    created.push((name, file));
                 }
-                ObjectKind::Tree => {
-                    meta_bytes += hex.len() + encoded.len() + 8;
-                    meta_map.insert(hex, encoded);
-                    if meta_bytes >= MAX_SUB_BUNDLE_JSON_BYTES {
-                        let fname = if meta_part == 0 {
-                            format!("bundle_meta_{}.json", batch_id)
-                        } else {
-                            format!("bundle_meta_{}_{}.json", batch_id, meta_part)
-                        };
-                        meta_part += 1;
-                        meta_bytes = 0;
-                        commit_bundle_names.push(fname.clone());
-                        self.flush_bundle_file(fname, &mut meta_map)?;
-                    }
-                }
-                ObjectKind::Blob => {
-                    let sz_key = format!("{}{}", BLOB_SIZE_PREFIX, hex);
-                    let sz_val = body_len.to_string();
-                    meta_bytes += sz_key.len() + sz_val.len() + 8;
-                    meta_map.insert(sz_key, sz_val);
+            }
+            // The index last: an index on Drive means all of its packs are complete.
+            create_latin1_file(folder, &index_name, &index_bytes);
+            created
+        })?;
 
-                    blob_bytes += hex.len() + encoded.len() + 8;
-                    blob_map.insert(hex, encoded);
-
-                    if blob_bytes >= MAX_SUB_BUNDLE_JSON_BYTES {
-                        let fname = if blob_part == 0 {
-                            format!("bundle_blob_{}.json", batch_id)
-                        } else {
-                            format!("bundle_blob_{}_{}.json", batch_id, blob_part)
-                        };
-                        blob_part += 1;
-                        blob_bytes = 0;
-                        self.flush_bundle_file(fname, &mut blob_map)?;
-                    }
-                    if meta_bytes >= MAX_SUB_BUNDLE_JSON_BYTES {
-                        let fname = if meta_part == 0 {
-                            format!("bundle_meta_{}.json", batch_id)
-                        } else {
-                            format!("bundle_meta_{}_{}.json", batch_id, meta_part)
-                        };
-                        meta_part += 1;
-                        meta_bytes = 0;
-                        commit_bundle_names.push(fname.clone());
-                        self.flush_bundle_file(fname, &mut meta_map)?;
-                    }
+        // Make the new objects readable for the rest of this request without reading Drive again.
+        self.packs.read_index_names.insert(index_name);
+        self.packs.files.extend(created);
+        self.packs.add_index(index);
+        if let Some(&chunk) = self.packs.chunk_ids.get(chunk_id) {
+            for (part, data) in packs.into_iter().enumerate() {
+                if let Some(data) = data {
+                    self.keep_pack_data(chunk, part as u8, std::rc::Rc::new(data));
                 }
             }
         }
 
-        if !commit_map.is_empty() {
-            let fname = if commit_part == 0 {
-                format!("bundle_commit_{}.json", batch_id)
-            } else {
-                format!("bundle_commit_{}_{}.json", batch_id, commit_part)
-            };
-            commit_bundle_names.push(fname.clone());
-            self.flush_bundle_file(fname, &mut commit_map)?;
-        }
-
-        if !blob_map.is_empty() {
-            let fname = if blob_part == 0 {
-                format!("bundle_blob_{}.json", batch_id)
-            } else {
-                format!("bundle_blob_{}_{}.json", batch_id, blob_part)
-            };
-            self.flush_bundle_file(fname, &mut blob_map)?;
-        }
-
-        if !meta_map.is_empty() {
-            let fname = if meta_part == 0 {
-                format!("bundle_meta_{}.json", batch_id)
-            } else {
-                format!("bundle_meta_{}_{}.json", batch_id, meta_part)
-            };
-            commit_bundle_names.push(fname.clone());
-            self.flush_bundle_file(fname, &mut meta_map)?;
-        }
-
-        self.record_pushed_commits_in_cache(&new_commit_items, &commit_bundle_names);
-
+        self.record_pushed_commits_in_cache(&new_commit_items, &[format!("pack:{}", chunk_id)]);
         if !cache_entries.is_empty() {
             cache_put_all(&cache_entries, CACHE_TTL_IMMUTABLE_SECS);
         }
+        self.merge_indexes_if_needed();
         Ok(())
+    }
+
+    /// Merge all index files into one `packs-<sha1>.idx` once there are more than
+    /// `MAX_UNMERGED_INDEX_FILES` per-chunk ones, then move the merged inputs to the trash. Readers that listed
+    /// the old files can still read them; a reader that sees both reads duplicates of the same locations.
+    /// Failures only cost lookup time, so they are logged, not returned.
+    fn merge_indexes_if_needed(&mut self) {
+        let listed = self.with_objects_folder(|folder| {
+            let mut out: Vec<(String, GasFile)> = Vec::new();
+            let iter = folder.get_files();
+            while iter.has_next() {
+                let file = iter.next();
+                let name = file.get_name();
+                if pack::is_index_file_name(&name) && !file.is_trashed() {
+                    out.push((name, file));
+                }
+            }
+            out
+        });
+        let Ok(files) = listed else {
+            return;
+        };
+        if files.iter().filter(|(n, _)| n.starts_with("pack-")).count() <= MAX_UNMERGED_INDEX_FILES {
+            return;
+        }
+        let mut indexes = Vec::with_capacity(files.len());
+        for (name, file) in &files {
+            match read_latin1_file(file).and_then(|b| pack::decode_index(&b)) {
+                Ok(index) => indexes.push(index),
+                Err(e) => {
+                    logger::log(&format!("[gitoxide-gas] Not merging pack indexes: {}: {}", name, e));
+                    return;
+                }
+            }
+        }
+        let merged = pack::merge_indexes(indexes);
+        let bytes = match pack::encode_index(&merged) {
+            Ok(b) => b,
+            Err(e) => {
+                logger::log(&format!("[gitoxide-gas] Not merging pack indexes: {}", e));
+                return;
+            }
+        };
+        let name = pack::merged_index_file_name(&bytes);
+        let _ = self.with_objects_folder(|folder| create_latin1_file(folder, &name, &bytes));
+        for (_, file) in &files {
+            file.set_trashed(true);
+        }
+        logger::log(&format!(
+            "[gitoxide-gas] Merged {} pack index files into {} ({} objects, {} chunks)",
+            files.len(),
+            name,
+            merged.entries.len(),
+            merged.chunks.len()
+        ));
+    }
+
+    /// Read the next unread index file into `self.packs`; `false` when none is left.
+    fn read_next_index(&mut self) -> bool {
+        self.ensure_bundle_catalog_loaded();
+        while let Some((name, file)) = self.packs.unread_indexes.pop() {
+            if !self.packs.read_index_names.insert(name.clone()) {
+                continue;
+            }
+            match read_latin1_file(&file).and_then(|b| pack::decode_index(&b)) {
+                Ok(index) => {
+                    self.packs.add_index(index);
+                    return true;
+                }
+                Err(e) => logger::log(&format!("[gitoxide-gas] Skipping pack index {}: {}", name, e)),
+            }
+        }
+        false
+    }
+
+    /// Where `oid` is stored in a pack, reading index files until it is found.
+    fn locate_packed(&mut self, oid: &ObjectId) -> Option<IndexEntry> {
+        loop {
+            if let Some(e) = self.packs.locations.get(oid) {
+                return Some(*e);
+            }
+            if !self.read_next_index() {
+                return None;
+            }
+        }
+    }
+
+    fn keep_pack_data(&mut self, chunk: u32, part: u8, data: std::rc::Rc<Vec<u8>>) {
+        if self.packs.data_bytes + data.len() > MAX_PACK_DATA_BYTES {
+            self.packs.data.clear();
+            self.packs.data_bytes = 0;
+        }
+        self.packs.data_bytes += data.len();
+        self.packs.data.insert((chunk, part), data);
+    }
+
+    /// Bytes of a pack file (checked against its index record), read from Drive once per request.
+    fn pack_data(&mut self, chunk: u32, part: u8) -> Result<std::rc::Rc<Vec<u8>>, String> {
+        if let Some(data) = self.packs.data.get(&(chunk, part)) {
+            return Ok(data.clone());
+        }
+        let (id, info) = self
+            .packs
+            .chunks
+            .get(chunk as usize)
+            .and_then(|c| c.packs[part as usize].map(|info| (c.id.clone(), info)))
+            .ok_or_else(|| "pack index refers to a missing pack".to_string())?;
+        let name = pack::pack_file_name(&id, part);
+        let bytes = match self.packs.files.get(&name) {
+            Some(file) => read_latin1_file(file)?,
+            None => self
+                .with_objects_folder(|folder| find_child_file_by_name(folder, &name).map(|f| read_latin1_file(&f)))?
+                .ok_or_else(|| format!("pack file {} not found", name))??,
+        };
+        pack::verify_pack(&bytes, &info).map_err(|e| format!("{}: {}", name, e))?;
+        let data = std::rc::Rc::new(bytes);
+        self.keep_pack_data(chunk, part, data.clone());
+        Ok(data)
+    }
+
+    /// Loose bytes (`<kind> <size>\0<body>`) of `oid` from the pack storage.
+    fn read_packed_object(&mut self, oid: &ObjectId) -> Option<Vec<u8>> {
+        let entry = self.locate_packed(oid)?;
+        let result = self.pack_data(entry.chunk, entry.part).and_then(|data| {
+            let key = (u64::from(entry.chunk) << 2) | u64::from(entry.part);
+            pack::read_pack_object(&data, key, entry.offset as usize, &mut self.base_cache)
+        });
+        match result {
+            Ok((kind, body)) if kind == entry.kind && body.len() == entry.size as usize => {
+                let header = gix_object::encode::loose_header(kind, body.len() as u64);
+                let mut loose = Vec::with_capacity(header.len() + body.len());
+                loose.extend_from_slice(&header);
+                loose.extend_from_slice(&body);
+                Some(loose)
+            }
+            Ok(_) => {
+                logger::log(&format!("[gitoxide-gas] Pack entry of {} does not match its index", oid.to_hex()));
+                None
+            }
+            Err(e) => {
+                logger::log(&format!("[gitoxide-gas] Cannot read {} from its pack: {}", oid.to_hex(), e));
+                None
+            }
+        }
+    }
+
+    /// Read the commits of every pack chunk not tagged `pack:<chunk id>` in `indexed` yet (commit list
+    /// rebuild). Returns `true` when the time budget ran out before all chunks were read.
+    fn scan_packs_for_commits(
+        &mut self,
+        commits_by_oid: &mut BTreeMap<ObjectId, CommitItem>,
+        indexed: &mut BTreeSet<String>,
+        start_secs: u64,
+    ) -> bool {
+        while self.read_next_index() {}
+        let mut by_chunk: BTreeMap<u32, Vec<ObjectId>> = BTreeMap::new();
+        for e in self.packs.locations.values() {
+            if e.kind == ObjectKind::Commit {
+                by_chunk.entry(e.chunk).or_default().push(e.oid);
+            }
+        }
+        let total = by_chunk.len();
+        for (done, (chunk, oids)) in by_chunk.into_iter().enumerate() {
+            let tag = format!("pack:{}", self.packs.chunks[chunk as usize].id);
+            if indexed.contains(&tag) {
+                continue;
+            }
+            for oid in oids {
+                if commits_by_oid.contains_key(&oid) {
+                    continue;
+                }
+                if let Some(item) = self
+                    .read_loose_object(&oid)
+                    .and_then(|loose| parse_commit_item_from_loose(oid, &loose))
+                {
+                    commits_by_oid.insert(oid, item);
+                }
+            }
+            indexed.insert(tag);
+            if done + 1 < total && current_unix_secs().saturating_sub(start_secs) >= MAX_COLD_SCAN_SECS {
+                return true;
+            }
+        }
+        false
     }
 
     /// Batch-prefetch multiple Git objects from GAS `CacheService.getScriptCache().getAll(...)`
@@ -1248,7 +1420,7 @@ impl GasGitStore {
                     && !self.blob_size_cache.contains_key(oid)
             })
             .take(100)
-            .map(|oid| (*oid, git_obj_cache_key(&oid.to_hex().to_string())))
+            .map(|oid| (*oid, git_obj_cache_key(&self.folder_id, &oid.to_hex().to_string())))
             .collect();
         if missing.is_empty() {
             return;
@@ -1277,7 +1449,9 @@ impl GasGitStore {
                 return Some(size as usize);
             }
         }
-        self.ensure_bundle_catalog_loaded();
+        if let Some(e) = self.locate_packed(oid) {
+            return (e.kind == ObjectKind::Blob).then_some(e.size as usize);
+        }
         // Pop meta bundles on demand until `blob_size_cache` or `compressed_object_index` has `oid`
         while !self.blob_size_cache.contains_key(oid)
             && !self.compressed_object_index.contains_key(oid)
@@ -1396,6 +1570,8 @@ impl GasGitStore {
         let mut meta_files: Vec<GasFile> = Vec::new();
         let mut blob_files: Vec<GasFile> = Vec::new();
         let mut loose_files: Vec<(ObjectId, GasFile)> = Vec::new();
+        let mut pack_files: Vec<(String, GasFile)> = Vec::new();
+        let mut index_files: Vec<(String, GasFile)> = Vec::new();
         let mut found_separated_blobs = false;
 
         let _ = self.with_objects_folder(|objects_folder| {
@@ -1406,7 +1582,11 @@ impl GasGitStore {
                     continue;
                 }
                 let name = file.get_name();
-                if name.starts_with("bundle_commit_") && name.ends_with(".json") {
+                if pack::is_pack_file_name(&name) {
+                    pack_files.push((name, file));
+                } else if pack::is_index_file_name(&name) {
+                    index_files.push((name, file));
+                } else if name.starts_with("bundle_commit_") && name.ends_with(".json") {
                     commit_files.push(file);
                 } else if name.starts_with("bundle_blob_") && name.ends_with(".json") {
                     found_separated_blobs = true;
@@ -1432,6 +1612,14 @@ impl GasGitStore {
             }
         }
 
+        for (name, file) in pack_files {
+            self.packs.files.entry(name).or_insert(file);
+        }
+        // Merged indexes cover most objects: read them first (`pop` takes from the end).
+        index_files.retain(|(name, _)| !self.packs.read_index_names.contains(name));
+        index_files.sort_by_key(|(name, _)| name.starts_with("packs-"));
+        self.packs.unread_indexes = index_files;
+
         commit_files.reverse();
         meta_files.reverse();
         blob_files.reverse();
@@ -1452,12 +1640,13 @@ impl GasGitStore {
         }
     }
 
-    /// Read loose object bytes (`<kind> <size>\0<body>`) by `ObjectId` using a 5-tier lazy hierarchy:
+    /// Read loose object bytes (`<kind> <size>\0<body>`) by `ObjectId` using a 6-tier lazy hierarchy:
     /// 1. In-memory inflated `object_cache` (0ms)
     /// 2. In-memory `compressed_object_index` (~0.05ms single-object inflate)
     /// 3. GAS `CacheService.getScriptCache()` (~1-2ms, 0 `DriveApp` calls)
-    /// 4. On-demand newest-first pop of `unloaded_commit_bundles` and `unloaded_meta_bundles` (stops as soon as `oid` is indexed!)
-    /// 5. On-demand newest-first pop of `unloaded_blob_bundles` (ONLY if `oid` is a Blob, never for Commit/Tree lookups!)
+    /// 4. Pack storage: index files until `oid` is found, then its pack file (once per request)
+    /// 5. Legacy bundles: on-demand newest-first pop of `unloaded_commit_bundles` and `unloaded_meta_bundles` (stops as soon as `oid` is indexed!)
+    /// 6. On-demand newest-first pop of `unloaded_blob_bundles` (ONLY if `oid` is a Blob, never for Commit/Tree lookups!)
     pub fn read_loose_object(&mut self, oid: &ObjectId) -> Option<Vec<u8>> {
         if let Some(cached) = self.object_cache.get(oid) {
             return Some(cached.clone());
@@ -1472,7 +1661,7 @@ impl GasGitStore {
         }
 
         let oid_hex = oid.to_hex().to_string();
-        let cache_key = git_obj_cache_key(&oid_hex);
+        let cache_key = git_obj_cache_key(&self.folder_id, &oid_hex);
 
         if let Some(encoded) = cache_get(&cache_key) {
             if let Some(decoded) = decode_stored_loose_object(&encoded) {
@@ -1481,6 +1670,17 @@ impl GasGitStore {
             }
         }
 
+        if let Some(loose) = self.read_packed_object(oid) {
+            if loose.len() <= 65_536 {
+                let encoded = encode_stored_loose_object(&loose);
+                if encoded.len() <= 32_768 {
+                    cache_put(&cache_key, &encoded, CACHE_TTL_IMMUTABLE_SECS);
+                }
+            }
+            return Some(self.remember_decoded(*oid, loose));
+        }
+
+        // Legacy storage (JSON bundles / loose files of repositories created before pack storage).
         self.ensure_bundle_catalog_loaded();
 
         // If `oid` is not already known to be a separated Blob, check commit & meta bundles on-demand (newest first!)
@@ -1745,6 +1945,12 @@ impl GasGitStore {
             }
         }
 
+        // Pack storage: commits of chunks the commit list cache does not cover yet.
+        if !hit_time_budget && !is_graph_complete(&commits_by_oid) {
+            hit_time_budget =
+                self.scan_packs_for_commits(&mut commits_by_oid, &mut indexed_bundles, start_secs);
+        }
+
         // Next, if the commit graph from HEAD/refs is not yet complete in `commits_by_oid`,
         // scan unindexed `bundle_meta_*.json` / `bundle_*.json` files.
         // Retain `GasFile` handles so any subsequent `Tree` lookup in the same request still works!
@@ -1902,6 +2108,7 @@ impl GasGitStore {
         self.known_existing_objects.contains(oid)
             || self.object_cache.contains_key(oid)
             || self.compressed_object_index.contains_key(oid)
+            || self.locate_packed(oid).is_some()
             || self.read_loose_object(oid).is_some()
     }
 

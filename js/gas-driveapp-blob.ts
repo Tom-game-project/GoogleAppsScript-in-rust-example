@@ -3,8 +3,9 @@
 export class GasBlob {
 	public readonly blob: GoogleAppsScript.Base.Blob;
 
-	constructor(blobObject: GoogleAppsScript.Base.Blob) {
-		this.blob = blobObject;
+	/** Wraps `blobObject`; without one (the WIT `constructor()`), a new empty blob (`Utilities.newBlob("")`). */
+	constructor(blobObject?: GoogleAppsScript.Base.Blob) {
+		this.blob = blobObject ?? Utilities.newBlob("");
 	}
 
 	copyBlob(): GasBlob {

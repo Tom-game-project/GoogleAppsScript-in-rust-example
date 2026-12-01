@@ -1396,6 +1396,17 @@ export function createFork(repo, onSuccess, onError) {
   );
 }
 
+export function deleteRepository(repo, confirmName, onSuccess, onError) {
+  runServer(
+    "git_delete_repo",
+    [credentialArg(), repo, confirmName],
+    function (data) {
+      onSuccess(decodeServerState(data));
+    },
+    onError,
+  );
+}
+
 /// `window.confirm` (true where dialogs are unavailable).
 export function confirmAction(message) {
   try {

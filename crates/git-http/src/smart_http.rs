@@ -12,6 +12,7 @@ use gix_packetline::{
 use gix_zlib::Inflate;
 
 use gas_git_storage::*;
+pub(crate) use gas_git_storage::apply_git_delta;
 
 use crate::wit::gas::lock_service::gas_lock_service;
 use gas_git_auth::{Access, RefChange};
@@ -323,8 +324,9 @@ pub fn handle_receive_pack(req_body: &[u8], project_name: &str, access: &Access)
     }
 }
 
-/// Unpack a Git `PACK` v2 stream using `gix_zlib::Inflate`, `gix_hash`, and `gix_object`.
-/// Stores all unpacked objects in typed, size-split bundle files in Google Drive (`write_objects_batch`).
+/// Unpack a Git `PACK` v2 stream using `gix_zlib::Inflate`, `gix_hash`, and `gix_object`: every object is
+/// inflated, validated and hashed by the server, then the pack is stored split by object type with an index
+/// built from those hashes (`GasGitStore::write_pack_chunk`, see `gas_git_storage::pack`).
 pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usize, String> {
     if pack.len() < 32 {
         return Err(format!("pack too short ({} bytes)", pack.len()));
@@ -363,8 +365,9 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
 
     let mut pos = 12usize;
     let mut inflate = Inflate::default();
-    // Map pack entry byte offset -> ObjectId (avoids duplicating every object's Vec<u8> in memory!)
-    let mut by_offset: BTreeMap<usize, ObjectId> = BTreeMap::new();
+    // Pack entry byte offset -> index in `entries`.
+    let mut by_offset: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut entries: Vec<ReceivedEntry> = Vec::with_capacity(num_objects);
     let mut by_oid: BTreeMap<ObjectId, (ObjectKind, Vec<u8>)> = BTreeMap::new();
 
     for idx in 0..num_objects {
@@ -401,6 +404,7 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
                 idx, uncompressed_size, MAX_OBJECT_BYTES
             ));
         }
+        let header_end = pos;
 
         match obj_type {
             1..=4 => {
@@ -418,7 +422,17 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
                     .map_err(|e| format!("invalid {} object in pack: {}", kind, e))?;
                 let oid = gix_object::compute_hash(HashKind::Sha1, kind, &decompressed)
                     .map_err(|e| format!("Failed to compute SHA-1 hash: {}", e))?;
-                by_offset.insert(entry_start, oid);
+                by_offset.insert(entry_start, entries.len());
+                entries.push(ReceivedEntry {
+                    oid,
+                    kind,
+                    size: decompressed.len(),
+                    start: entry_start,
+                    header_end,
+                    data_start: header_end,
+                    data_end: pos,
+                    base: EntryBase::None,
+                });
                 by_oid.insert(oid, (kind, decompressed));
             }
             6 => {
@@ -443,10 +457,12 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
                 let base_offset = entry_start
                     .checked_sub(neg_offset)
                     .ok_or_else(|| "OFS_DELTA offset underflow".to_string())?;
-                let base_oid = by_offset
+                let base_idx = by_offset
                     .get(&base_offset)
                     .copied()
                     .ok_or_else(|| format!("OFS_DELTA base at offset {} not found", base_offset))?;
+                let base_oid = entries[base_idx].oid;
+                let data_start = pos;
 
                 let (delta_bytes, consumed) =
                     inflate_pack_entry(&mut inflate, &pack[pos..data_end], uncompressed_size)?;
@@ -464,7 +480,17 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
                     .map_err(|e| format!("invalid delta-reconstructed {} object: {}", base_kind, e))?;
                 let oid = gix_object::compute_hash(HashKind::Sha1, base_kind, &target_data)
                     .map_err(|e| format!("Failed to compute SHA-1 hash: {}", e))?;
-                by_offset.insert(entry_start, oid);
+                by_offset.insert(entry_start, entries.len());
+                entries.push(ReceivedEntry {
+                    oid,
+                    kind: base_kind,
+                    size: target_data.len(),
+                    start: entry_start,
+                    header_end,
+                    data_start,
+                    data_end: pos,
+                    base: EntryBase::Ofs(base_idx),
+                });
                 by_oid.insert(oid, (base_kind, target_data));
             }
             7 => {
@@ -474,6 +500,7 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
                 let base_oid = ObjectId::try_from(&pack[pos..pos + 20])
                     .map_err(|e| format!("invalid REF_DELTA base OID: {}", e))?;
                 pos += 20;
+                let data_start = pos;
 
                 let (delta_bytes, consumed) =
                     inflate_pack_entry(&mut inflate, &pack[pos..data_end], uncompressed_size)?;
@@ -495,7 +522,17 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
                     .map_err(|e| format!("invalid REF_DELTA {} object: {}", base_kind, e))?;
                 let oid = gix_object::compute_hash(HashKind::Sha1, base_kind, &target_data)
                     .map_err(|e| format!("Failed to compute SHA-1 hash: {}", e))?;
-                by_offset.insert(entry_start, oid);
+                by_offset.insert(entry_start, entries.len());
+                entries.push(ReceivedEntry {
+                    oid,
+                    kind: base_kind,
+                    size: target_data.len(),
+                    start: entry_start,
+                    header_end,
+                    data_start,
+                    data_end: pos,
+                    base: EntryBase::Resolve,
+                });
                 by_oid.insert(oid, (base_kind, target_data));
             }
             other => {
@@ -505,111 +542,10 @@ pub(crate) fn unpack_pack_v2(pack: &[u8], store: &mut GasGitStore) -> Result<usi
     }
 
     drop(by_offset);
-    // Persist all unpacked objects into Google Drive using streaming sub-bundles (draining `by_oid` to free memory)
-    store.write_objects_batch(&actual_trailer.to_hex().to_string(), by_oid)?;
+    if pos != data_end {
+        return Err(format!("{} unexpected bytes after the last pack object", data_end - pos));
+    }
+    store.write_pack_chunk(&actual_trailer.to_hex().to_string(), pack, &entries, by_oid)?;
 
     Ok(num_objects)
 }
-
-
-/// Read one byte from `data` at `*pos` with bounds checking.
-#[inline]
-pub(crate) fn read_delta_byte(data: &[u8], pos: &mut usize) -> Result<u8, String> {
-    let b = *data
-        .get(*pos)
-        .ok_or_else(|| "unexpected EOF in delta copy instruction".to_string())?;
-    *pos += 1;
-    Ok(b)
-}
-
-pub(crate) fn apply_git_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
-    let mut pos = 0usize;
-    let src_size = read_delta_varint(delta, &mut pos)?;
-    if src_size != base.len() {
-        return Err(format!(
-            "delta base size mismatch: expected {}, got {}",
-            src_size,
-            base.len()
-        ));
-    }
-    let dst_size = read_delta_varint(delta, &mut pos)?;
-    if dst_size > MAX_OBJECT_BYTES {
-        return Err(format!(
-            "delta result too large ({} bytes, limit {} bytes)",
-            dst_size, MAX_OBJECT_BYTES
-        ));
-    }
-    let mut out = Vec::with_capacity(dst_size);
-
-    while pos < delta.len() {
-        let cmd = delta[pos];
-        pos += 1;
-        if cmd & 0x80 != 0 {
-            let mut cp_off = 0usize;
-            let mut cp_size = 0usize;
-            for (bit, shift) in [(0x01u8, 0u32), (0x02, 8), (0x04, 16), (0x08, 24)] {
-                if cmd & bit != 0 {
-                    cp_off |= (read_delta_byte(delta, &mut pos)? as usize) << shift;
-                }
-            }
-            for (bit, shift) in [(0x10u8, 0u32), (0x20, 8), (0x40, 16)] {
-                if cmd & bit != 0 {
-                    cp_size |= (read_delta_byte(delta, &mut pos)? as usize) << shift;
-                }
-            }
-            if cp_size == 0 {
-                cp_size = 0x10000;
-            }
-            let cp_end = cp_off
-                .checked_add(cp_size)
-                .filter(|&end| end <= base.len())
-                .ok_or_else(|| "delta copy out of bounds".to_string())?;
-            if out.len() + cp_size > dst_size {
-                return Err("delta result exceeds declared size".to_string());
-            }
-            out.extend_from_slice(&base[cp_off..cp_end]);
-        } else if cmd != 0 {
-            let len = cmd as usize;
-            if pos + len > delta.len() {
-                return Err("delta literal insert out of bounds".to_string());
-            }
-            if out.len() + len > dst_size {
-                return Err("delta result exceeds declared size".to_string());
-            }
-            out.extend_from_slice(&delta[pos..pos + len]);
-            pos += len;
-        } else {
-            return Err("invalid delta opcode 0".to_string());
-        }
-    }
-
-    if out.len() != dst_size {
-        return Err(format!(
-            "delta result size mismatch: expected {}, got {}",
-            dst_size,
-            out.len()
-        ));
-    }
-    Ok(out)
-}
-
-pub(crate) fn read_delta_varint(data: &[u8], pos: &mut usize) -> Result<usize, String> {
-    let mut val = 0usize;
-    let mut shift = 0u32;
-    loop {
-        if *pos >= data.len() {
-            return Err("unexpected EOF reading delta varint".to_string());
-        }
-        if shift >= usize::BITS {
-            return Err("delta varint overflow".to_string());
-        }
-        let b = data[*pos];
-        *pos += 1;
-        val |= ((b & 0x7f) as usize) << shift;
-        if b & 0x80 == 0 {
-            return Ok(val);
-        }
-        shift += 7;
-    }
-}
-

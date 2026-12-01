@@ -218,5 +218,18 @@ dispatch(new page.CreateFork("alpha"));
 await settle();
 check("fork of an empty repository explains why it failed", html().includes("push a first commit before forking"));
 
+// 8. Repository deletion from the admin screen
+dispatch(new page.OpenAdmin());
+await settle();
+check("admin: delete section shown", html().includes("リポジトリの削除"));
+dispatch(new page.DeleteRepoSelect("beta"));
+dispatch(new page.DeleteRepoConfirmInput("bet"));
+check("admin: delete button disabled until the name matches", /<button[^>]*disabled[^>]*>削除する</.test(html()));
+dispatch(new page.DeleteRepoConfirmInput("beta"));
+check("admin: delete button enabled after typing the name", !/<button[^>]*disabled[^>]*>削除する</.test(html()));
+dispatch(new page.RequestDeleteRepo());
+await settle();
+check("admin: repository deleted", !H.J(H.ctx.git_list_repos(null)).repositories.some((r) => r.name === "beta") && html().includes("was deleted"), html().slice(0, 300));
+
 console.log(failures === 0 ? "\nUI ALL PASSED" : `\n${failures} UI FAILED`);
 process.exit(failures === 0 ? 0 : 1);

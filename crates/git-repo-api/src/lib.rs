@@ -102,6 +102,35 @@ fn create_fork(access: &mut Access, repo: &str) -> Result<serde_json::Value, Str
     }))
 }
 
+/// Delete a repository (administrators only, with the name typed again as confirmation).
+fn delete_repo(access: &mut Access, repo: &str, confirm_name: &str) -> Result<query::WebUiStateResponse, String> {
+    access.check_admin()?;
+    let repo = parse_project_segment(repo)?;
+    let confirmed = parse_project_segment(confirm_name).map(|c| c == repo).unwrap_or(false);
+    if !confirmed {
+        return Err(format!("Type the repository name '{repo}' to confirm the deletion."));
+    }
+    let folder_id = {
+        let _lock = RefLock::acquire()?;
+        GasGitStore::delete_repository(&repo)?
+    };
+    let now = access.now_ms();
+    let users = access.acl.forget_repo(&repo, now)?;
+    let actor = access.actor();
+    access.acl.audit(
+        now,
+        &actor,
+        "repo.delete",
+        &format!("{repo} (Drive folder {folder_id} moved to trash; grants removed from {} user(s))", users.len()),
+    );
+    Ok(query::build_web_ui_state(
+        None,
+        Some(format!(
+            "Repository '{repo}.git' was deleted (moved to the Drive trash; it can be restored from Drive within 30 days)."
+        )),
+    ))
+}
+
 fn denied(error: String) -> String {
     json!({ "ok": false, "error": error }).to_string()
 }
@@ -154,6 +183,20 @@ impl Guest for Component {
         match create_fork(&mut access, &repo) {
             Ok(v) => v.to_string(),
             Err(e) => denied(e),
+        }
+    }
+
+    /// Delete a repository (administrators only; `confirm_name` must repeat the name).
+    fn delete_repo(credential: Option<String>, repo: String, confirm_name: String) -> String {
+        let mut access = access(credential);
+        match delete_repo(&mut access, &repo, &confirm_name) {
+            Ok(state) => visible_state(&access, state),
+            Err(e) => {
+                let mut state = query::build_web_ui_state(None, None);
+                state.ok = false;
+                state.error = Some(e);
+                visible_state(&access, state)
+            }
         }
     }
 

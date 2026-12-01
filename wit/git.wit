@@ -38,6 +38,10 @@ interface repo-api {
 	/// 呼び出し元の fork を作る: 既定ブランチの先頭を指す `refs/heads/forks/<email>/<既定ブランチ名>` を作成する
 	/// (fork は同じリポジトリ内のブランチ領域なので、Drive の容量を使わない)。`fork` 以上の権限が必要。
 	create-fork: func(credential: option<string>, repo: string) -> string;
+	/// リポジトリを削除する (管理者のみ)。`confirm-name` にリポジトリ名を入れたときだけ実行する。
+	/// Drive のフォルダーをゴミ箱に移し (30 日間は Drive から復元できる)、公開範囲・ブランチ保護・
+	/// 全ユーザーのそのリポジトリへの権限を消す。
+	delete-repo: func(credential: option<string>, repo: string, confirm-name: string) -> string;
 }
 
 /// ログインと自分のアクセストークンの管理 (Web UI の `google.script.run`)。戻り値はすべて JSON 文字列。

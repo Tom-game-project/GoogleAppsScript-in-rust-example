@@ -93,6 +93,7 @@ ACL はリクエストのたびにスクリプトプロパティから読み直�
 | **停止** | そのユーザーのすべての権限を止める。トークン・ログインセッションも、停止中は使えない | 「再開」（トークンはそのまま使える） |
 | **トークン・セッションを失効** | アクセストークンをすべて削除し、ログイン中のセッションを無効にする（権限の設定は残る） | 本人が再ログインしてトークンを発行し直す |
 | **削除** | ユーザーとトークンを削除する | もう一度登録する |
+| **リポジトリの削除**（管理画面の下部） | Drive のフォルダー（オブジェクト・ブランチ・fork を含む）をゴミ箱に移し、全ユーザーのそのリポジトリへの権限・公開範囲・ブランチ保護を消す。同じ名前で作り直しても、前のリポジトリの権限やキャッシュは引き継がない。読み取り専用モード中でも実行できる（容量を空けるため） | 30 日以内なら Google Drive のゴミ箱から復元（権限は付け直しが必要）。**ゴミ箱を空にするまで Drive の容量は空かない** |
 | 設定「**読み取り専用モード**」 | 全員（オーナーを含む）の push・リポジトリ作成・fork を止める。閲覧と clone は続けられる。Drive の容量が足りなくなったときの緊急停止用 | 設定をオフにする |
 
 - すでに処理中の push（1 リクエスト）は最後まで実行されます。分割 push は、次のリクエストから拒否されます。
@@ -162,6 +163,7 @@ git config --global gas.accessToken gast_...       # 全リポジトリ
 | :--- | :--- |
 | `git_list_repos(credential)` / `git_create_repo(credential, repo, description)` / `git_get_commits(credential, repo)` / `git_get_commit_detail(credential, repo, oid)` | リポジトリ API（権限で絞り込み、`viewer` に呼び出し元と権限） |
 | `git_create_fork(credential, repo)` | 自分の fork（`forks/<email>/<既定ブランチ>`）を作成 |
+| `git_delete_repo(credential, repo, confirmName)` | リポジトリを削除（管理者のみ。`confirmName` に同じ名前が必要） |
 | `git_auth_whoami(credential)` | 呼び出し元と権限 |
 | `git_auth_request_code(email)` / `git_auth_verify_code(email, code)` / `git_auth_logout(credential)` | ログインコード |
 | `git_auth_list_my_tokens` / `git_auth_create_my_token(credential, label, days)` / `git_auth_revoke_my_token(credential, id)` | 自分のトークン |

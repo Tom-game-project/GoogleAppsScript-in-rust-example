@@ -66,12 +66,19 @@ pub type Model {
     error: Option(String),
     access: access.Model,
     fork: Option(types.ForkResult),
+    delete_repo: String,
+    delete_confirm: String,
   )
 }
 
 pub type Msg {
   AccessMsg(access.Msg)
   CreateFork(String)
+  DeleteRepoSelect(String)
+  DeleteRepoConfirmInput(String)
+  RequestDeleteRepo
+  SubmitDeleteRepo(repo: String, confirm: String)
+  RepoDeleted(Result(ServerState, String))
   ForkCreated(Result(types.ForkResult, String))
   OpenAccount
   OpenAdmin
@@ -127,6 +134,8 @@ pub fn init(_flags: Nil) -> #(Model, Effect(Msg)) {
       error: None,
       access: access_model,
       fork: None,
+      delete_repo: "",
+      delete_confirm: "",
     )
   #(
     initial_model,
@@ -175,6 +184,55 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
     )
 
     ForkCreated(Error(err)) -> #(
+      Model(..model, is_loading: False, error: Some(err)),
+      effect.none(),
+    )
+
+    DeleteRepoSelect(repo) -> #(
+      Model(..model, delete_repo: repo, delete_confirm: ""),
+      effect.none(),
+    )
+
+    DeleteRepoConfirmInput(v) -> #(
+      Model(..model, delete_confirm: v),
+      effect.none(),
+    )
+
+    RequestDeleteRepo ->
+      case model.delete_repo {
+        "" -> #(
+          Model(..model, error: Some("削除するリポジトリを選んでください。")),
+          effect.none(),
+        )
+        repo -> #(
+          model,
+          api.confirm(
+            repo
+              <> ".git を削除します。Drive のゴミ箱に移り、全ユーザーのこのリポジトリへの権限・公開範囲・ブランチ保護も消えます。よろしいですか?",
+            SubmitDeleteRepo(repo, model.delete_confirm),
+          ),
+        )
+      }
+
+    SubmitDeleteRepo(repo, confirm) -> #(
+      Model(..model, is_loading: True, message: None, error: None),
+      api.delete_repository(repo, confirm, RepoDeleted),
+    )
+
+    RepoDeleted(Ok(state)) -> {
+      let #(next, eff) = update(model, ServerStateReceived(Ok(state)))
+      #(
+        Model(
+          ..next,
+          delete_repo: "",
+          delete_confirm: "",
+          selected_project: None,
+        ),
+        effect.batch([eff, effect.map(access.load_admin(), AccessMsg)]),
+      )
+    }
+
+    RepoDeleted(Error(err)) -> #(
       Model(..model, is_loading: False, error: Some(err)),
       effect.none(),
     )
@@ -477,14 +535,18 @@ pub fn view(model: Model) -> Element(Msg) {
           AccessMsg,
         )
       ViewAdmin ->
-        element.map(
-          access.view_admin(
-            model.access,
-            list.map(model.repositories, fn(r) { r.name }),
-            model.base_url,
+        html.div([], [
+          element.map(
+            access.view_admin(
+              model.access,
+              list.map(model.repositories, fn(r) { r.name }),
+              model.base_url,
+            ),
+            AccessMsg,
           ),
-          AccessMsg,
-        )
+          html.hr([]),
+          view_delete_repository(model),
+        ])
       ViewCommits(_) -> {
         case model.active_commits {
           Some(repo_commits) ->
@@ -578,5 +640,54 @@ pub fn view(model: Model) -> Element(Msg) {
           quick_setup.view_quick_setup(model.base_url, model.selected_project),
         ])
     },
+  ])
+}
+
+/// Admin screen: delete a repository (type its name again to enable the button).
+fn view_delete_repository(model: Model) -> Element(Msg) {
+  let names = list.map(model.repositories, fn(r) { r.name })
+  let confirmed =
+    model.delete_repo != ""
+    && types.normalize_repo_name(model.delete_confirm) == model.delete_repo
+  html.section([], [
+    html.h3([], [text("リポジトリの削除")]),
+    html.p([], [
+      html.small([], [
+        text(
+          "Drive のフォルダー (オブジェクト・ブランチ・fork を含む) をゴミ箱に移します。30 日間は Google Drive のゴミ箱から復元できますが、ゴミ箱を空にするまで Drive の容量は空きません。全ユーザーのこのリポジトリへの権限・公開範囲・ブランチ保護も削除されます。",
+        ),
+      ]),
+    ]),
+    html.p([], [
+      text("リポジトリ: "),
+      html.select([event.on_change(DeleteRepoSelect)], [
+        html.option(
+          [attribute.value(""), attribute.selected(model.delete_repo == "")],
+          "選択してください",
+        ),
+        ..list.map(names, fn(n) {
+          html.option(
+            [attribute.value(n), attribute.selected(n == model.delete_repo)],
+            n <> ".git",
+          )
+        })
+      ]),
+      text(" 確認のためリポジトリ名を入力: "),
+      html.input([
+        attribute.type_("text"),
+        attribute.placeholder(model.delete_repo),
+        attribute.value(model.delete_confirm),
+        event.on_input(DeleteRepoConfirmInput),
+      ]),
+      text(" "),
+      html.button(
+        [
+          attribute.type_("button"),
+          attribute.disabled(model.is_loading || !confirmed),
+          event.on_click(RequestDeleteRepo),
+        ],
+        [text("削除する")],
+      ),
+    ]),
   ])
 }

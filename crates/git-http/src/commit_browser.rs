@@ -1272,7 +1272,7 @@ mod tests {
 
     // --- Hardened pack / delta parsing (malformed input must return Err, never panic or over-allocate) ---
 
-    use gas_git_storage::{MAX_OBJECT_BYTES, inflate_pack_entry};
+    use gas_git_storage::{MAX_OBJECT_BYTES, inflate_pack_entry, read_delta_varint};
     use gix_zlib::Inflate;
 
     fn varint(mut v: usize) -> Vec<u8> {

@@ -38,7 +38,7 @@ GAS `doGet` / `doPost` can only return text, so binary Git responses are returne
 
 Repositories are stored by default inside the Google Drive folder given by the **`GIT_DRIVE_FOLDER_ID`** Script Property. Each project lives in that folder as a `<project_name>.git` subfolder.
 
-Drive API calls are the most expensive operation on GAS (hundreds of milliseconds each). The server therefore does **not** write one file per Git object. Instead, **the objects received in one push are grouped by type into a few JSON files (bundles)**:
+Drive API calls are the most expensive operation on GAS (hundreds of milliseconds each). The server therefore does **not** write one file per Git object. Instead, **the pack received in one push is stored as three packfiles, one per object type, plus one index** (`crates/git-storage/src/pack.rs`):
 
 ```text
 <Google Drive Folder (GIT_DRIVE_FOLDER_ID)>/
@@ -47,39 +47,38 @@ Drive API calls are the most expensive operation on GAS (hundreds of millisecond
 │   ├── refs.json             {"refs/heads/main": "<sha1-hex>", ...}
 │   ├── commits_cache.json    persistent commit-list index (see 1.3)
 │   └── objects/
-│       ├── bundle_commit_<pack-sha1>.json   Commit and Tag objects only
-│       ├── bundle_meta_<pack-sha1>.json     Tree objects + blob size table
-│       ├── bundle_blob_<pack-sha1>.json     Blobs (file contents)
-│       ├── bundle_blob_<pack-sha1>_1.json   … split into _1, _2, … beyond 4 MB
+│       ├── pack-<pack-sha1>-commit.pack   commits and tags
+│       ├── pack-<pack-sha1>-tree.pack     trees
+│       ├── pack-<pack-sha1>-blob.pack     blobs (file contents)
+│       ├── pack-<pack-sha1>.idx           index (object id -> packfile, offset, type, size)
+│       ├── packs-<sha1>.idx               indexes of several pushes merged into one
 │       └── ...
 ├── project-beta.git/
 └── ...
 ```
 
-- **`<pack-sha1>`** is the trailing SHA-1 checksum of the pushed pack, so re-sending the same pack produces the same name.
-- **Bundle contents**: a JSON object `{"<object sha1>": "<stored string>", ...}`.
-- **Stored string**: an encoding of the loose object `<kind> <size>\0<body>`, in one of two forms:
-  - `z:<uncompressed size>:<Base64>`: used when the object is at least 128 bytes and zlib actually shrinks it. Text-heavy repositories typically shrink 5–10x.
-  - `<Base64>`: otherwise (uncompressed).
-- **Blob size table**: `bundle_meta_*` also contains `"__sz__:<blob sha1>": "<bytes>"` entries. Directory listings show file sizes, and this table lets them do so without opening blob bundles.
-- **Splitting**: each bundle type is split when its JSON reaches 4 MB, to avoid Drive and V8 memory spikes.
-- **Backward compatibility**: files written by older versions remain readable: 40-hex-character files directly under `objects/` (one file per object) and untyped `bundle_*.json` files. New writes only produce the typed bundles above.
+- **`<pack-sha1>`**: the trailing SHA-1 checksum of the pushed pack. Re-sending the same pack produces the same names.
+- **Packfiles**: real Git packfiles (`PACK` v2 header, SHA-1 trailer). The client's compressed entries and deltas are copied as they are, without recompressing or recomputing deltas. Git only deltifies an object against one of the same type, so splitting by type keeps every delta base in the same file (only `OFS_DELTA` offsets are rewritten). `REF_DELTA` entries (thin packs) are stored resolved, as whole objects, so each packfile can be read on its own.
+- **Why split by type**: the commit history only reads the commit packfile, directory listings only the tree packfile and the index (which also holds blob sizes); blob packfiles are opened only when their contents are needed.
+- **Index**: a binary list of object id, packfile, offset, type and size, sorted by id. Object ids are **computed by the server from the contents**; nothing the client declares is trusted. The index also records each packfile's SHA-1 and length, which are checked when it is read (a file damaged on Drive gives an error instead of wrong data). The index file itself is verified by its trailing SHA-1.
+- **Index merging**: once there are more than 16 per-push indexes (`pack-*.idx`), they are all merged into one `packs-<sha1>.idx` and the merged ones are moved to the trash, which bounds the number of index files a lookup reads.
+- **Representation on Drive**: binary data is stored as a Latin-1 (ISO-8859-1) string (MIME type `application/octet-stream`). Each byte is one character, so the file is as large as the data (Base64 would add 33%), and `Blob.getDataAsString("ISO-8859-1")` returns every byte value exactly. GAS's `Blob.getBytes()` and `Utilities.base64Decode` take seconds on a few MB, so they are not used.
+- **Earlier formats**: files of repositories created before pack storage remain readable (typed JSON bundles `bundle_commit_*` / `bundle_meta_*` / `bundle_blob_*`, untyped `bundle_*.json`, and 40-hex-character files). New writes only produce pack storage. Conversely, servers older than pack storage cannot read it: rolling a deployment back to such a version makes repositories pushed in pack storage unreadable.
 
 ### 1.3 Reads and Caching
 
 `GasGitStore::read_loose_object` looks in the cheapest place first and stops as soon as it finds the object:
 
 1. In-request memory (inflated objects, capped at 12 MB)
-2. In-request memory (compressed strings from bundles already read)
-3. GAS `CacheService` (across requests, up to 6 hours; objects up to 32 KB only)
-4. `bundle_commit_*` then `bundle_meta_*`, opened one at a time, newest first
-5. `bundle_blob_*`, opened only when the object is known to be a blob
+2. GAS `CacheService` (across requests, up to 6 hours; objects up to 32 KB compressed only)
+3. Pack storage: index files until the object is found (merged indexes first), then its packfile. Packfiles are kept in memory for the request (up to 24 MB), as are resolved delta bases (up to 16 MB), so a delta chain is not inflated again for every object that shares it.
+4. Earlier formats: `bundle_commit_*` then `bundle_meta_*`, one at a time, newest first; `bundle_blob_*` only when the object is known to be a blob.
 
 The commit list (used by the Web UI graph and the `/<project>.git` listing) is resolved in three steps:
 
 1. A compressed list in `CacheService`, split into at most 16 shards because of the 100 KB value limit.
-2. `commits_cache.json`, a persistent index holding the commit list, the names of bundles already scanned, and the HEAD/ref values it was built for. It is used directly when HEAD and refs match and the graph has no gaps.
-3. A scan of only the bundles not yet indexed. If the scan exceeds 200 seconds, progress is saved to `commits_cache.json` and the next request continues from there (this keeps huge repositories within the 6-minute GAS limit).
+2. `commits_cache.json`, a persistent index holding the commit list, the pushes (`pack:<pack-sha1>`) and bundles already scanned, and the HEAD/ref values it was built for. It is used directly when HEAD and refs match and the graph has no gaps.
+3. A read of only the commit packfiles (or, for earlier formats, bundles) not yet indexed. If the scan exceeds 200 seconds, progress is saved to `commits_cache.json` and the next request continues from there (this keeps huge repositories within the 6-minute GAS limit).
 
 The server also caches the following in `CacheService`; the relevant keys are invalidated on push:
 - whether a repository exists
@@ -95,7 +94,7 @@ The server also caches the following in `CacheService`; the relevant keys are in
    - inflates every object and resolves `OFS_DELTA` / `REF_DELTA` against their bases
    - recomputes every object's SHA-1
    - caps each object at 64 MiB
-3. It writes the bundles described in 1.2 and appends the new commits to `commits_cache.json`.
+3. It writes the packfiles described in 1.2 and then the index (an index on Drive means its packfiles are complete), appends the new commits to `commits_cache.json`, and merges the indexes once there are more than 16.
 4. It updates refs with the same compare-and-swap rule as `git receive-pack`: a ref is changed only if its current value equals the command's old value.
    - Updates outside `refs/` are rejected.
    - Updates whose new tip object does not exist are rejected.
@@ -143,7 +142,7 @@ What the client already has is derived from the ancestry of the common commits, 
 | **`gix-zlib`** | Pure-Rust (`zlib-rs`) compression (`stream::deflate::Write`) and decompression (`Inflate::once`) of pack entries and `z:`-encoded stored strings |
 | **`gix-validate`** | Validating reference names (`refs/heads/*`, `refs/tags/*`) on `git push` |
 
-Delta application (`apply_git_delta`) and the bundle storage format are implemented specifically for GAS.
+Delta application (`apply_git_delta`) and the pack storage format (`pack.rs`) are implemented specifically for GAS.
 
 ---
 

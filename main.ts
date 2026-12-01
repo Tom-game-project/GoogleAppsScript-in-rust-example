@@ -35,6 +35,7 @@ interface GasGlobal {
     git_get_commits: (credential: string | undefined, repo: string) => string;
     git_get_commit_detail: (credential: string | undefined, repo: string, commitOid: string) => string;
     git_create_fork: (credential: string | undefined, repo: string) => string;
+    git_delete_repo: (credential: string | undefined, repo: string, confirmName: string) => string;
     git_auth_whoami: (credential?: string) => string;
     git_auth_request_code: (email: string) => string;
     git_auth_verify_code: (email: string, code: string) => string;
@@ -148,6 +149,10 @@ global.git_get_commit_detail = function(credential: string | undefined, repo: st
 
 global.git_create_fork = function(credential: string | undefined, repo: string): string {
     return repoApi.createFork(opt(credential), str(repo));
+};
+
+global.git_delete_repo = function(credential: string | undefined, repo: string, confirmName: string): string {
+    return repoApi.deleteRepo(opt(credential), str(repo), str(confirmName));
 };
 
 global.git_auth_whoami = function(credential?: string): string {

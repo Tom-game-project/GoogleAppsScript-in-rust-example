@@ -16,5 +16,7 @@ pub mod wit {
     });
 }
 
+pub mod pack;
 mod store;
+pub use pack::{EntryBase, ReceivedEntry, apply_git_delta, read_delta_byte, read_delta_varint};
 pub use store::*;
