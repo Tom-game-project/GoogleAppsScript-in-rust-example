@@ -42,8 +42,8 @@ pub(crate) fn sha256_hex(text: &str) -> String {
 /// 32 random bytes: SHA-256 of three `Utilities.getUuid()` (version-4 UUIDs, 122 random bits each, from the
 /// server's secure generator).
 ///
-/// `wasi:random` is not used: its `u64` parameters / results cross the JS boundary as native `BigInt`, which
-/// the bundle's BigInt→JSBI transform (babel.config.json) cannot handle.
+/// `wasi:random` would end up in the same place (js/wasi-random.ts is `Utilities.getUuid` + SHA-256), so this
+/// uses Utilities directly instead of adding another import to the world.
 fn random_block() -> Vec<u8> {
     let seed = format!(
         "{}:{}:{}",

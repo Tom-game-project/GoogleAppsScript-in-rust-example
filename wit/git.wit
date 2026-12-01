@@ -110,8 +110,8 @@ world git-storage {
 ///   Properties    … ユーザー・リポジトリの権限・設定・トークン (ハッシュのみ)
 ///   Cache         … ログインコードとログインセッション
 ///   Session       … Google セッションのユーザー (オーナー / 同じドメイン) とオーナーのメールアドレス
-///   Utilities     … トークンの SHA-256 と乱数 (getUuid を SHA-256 で混ぜる。
-///                   wasi:random は u64 の受け渡しが GAS 向けの BigInt→JSBI 変換で壊れるため使わない)
+///   Utilities     … トークンの SHA-256 と乱数 (getUuid を SHA-256 で混ぜる。js/wasi-random.ts の
+///                   wasi:random も同じ getUuid + SHA-256 なので、import を増やさず直接使う)
 ///   system-clock  … 有効期限
 world git-auth {
 	import wasi:clocks/system-clock@0.3.2;

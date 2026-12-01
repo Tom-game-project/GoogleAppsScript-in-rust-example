@@ -277,6 +277,7 @@ WEBPACK_SRCS := \
 	textencoderdecoder.ts \
 	webpack.config.js \
 	babel.config.json \
+	tools/babel-plugin-bigint-literals.cjs \
 	tsconfig.json \
 	tsconfig.git-server.json
 
@@ -481,6 +482,7 @@ test-access: build-pack
 	node tools/test_access_control.cjs $(CURDIR)
 	node tools/test_web_ui_access.mjs $(CURDIR)
 	python3 tools/test_branch_protection.py
+	node tools/test_bigint_boundary.cjs $(CURDIR)
 
 # Remove all build outputs (dist, target, web/build)
 clean:

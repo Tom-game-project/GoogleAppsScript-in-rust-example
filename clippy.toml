@@ -25,7 +25,8 @@ disallowed-methods = [
     # Process / stdin.
     { path = "std::process::exit", reason = "return an error to the caller instead" },
     { path = "std::io::stdin", reason = "GAS has no stdin" },
-    # Seeded hashing: RandomState imports wasi:random/insecure-seed, which the GAS host does not provide.
+    # Seeded hashing: RandomState imports wasi:random/insecure-seed@0.2, which no world declares (it would be an
+    # undeclared host import). Use a fixed-seed hasher, or declare the import in the crate's world.
     { path = "std::collections::HashMap::new", reason = "use a fixed-seed hasher (BuildHasherDefault)" },
     { path = "std::collections::HashMap::with_capacity", reason = "use a fixed-seed hasher (BuildHasherDefault)" },
     { path = "std::collections::HashSet::new", reason = "use a fixed-seed hasher (BuildHasherDefault)" },

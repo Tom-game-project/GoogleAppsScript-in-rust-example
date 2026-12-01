@@ -7,9 +7,7 @@
       "forceAllTransforms": true
     }]
   ],
-  "plugins": [
-	  "babel-plugin-transform-bigint-to-jsbi"
-  ],
+  "plugins": ["./tools/babel-plugin-bigint-literals.cjs"],
   "assumptions": {
     "privateFieldsAsProperties": true,
     "setPublicClassFields": true

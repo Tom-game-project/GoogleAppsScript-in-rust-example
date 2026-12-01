@@ -44,6 +44,10 @@ appsscript.json ──► dist/appsscript.json ───────────
 - webpack は `ts-loader` の `transpileOnly` を使用し、型検査は `tsc --noEmit` を並列ステップで 1 回だけ実行します（型エラーは従来どおりビルド失敗になります）。webpack の filesystem キャッシュは `gas-webpack-plugin` の依存がシリアライズできず効かないため使用していません。
 - webpack / cargo は内容が同じだと出力ファイルを書き換えないため、Makefile で `touch` してタイムスタンプを揃えています（これが無いと毎回再実行＝relink されます）。
 - cargo は `--locked`、`make setup` は `pnpm install --frozen-lockfile` を使用し、ロックファイル通りの依存のみでビルドします。
+- **BigInt はネイティブのまま**です。以前は `babel-plugin-transform-bigint-to-jsbi` で BigInt を JSBI に置き換えていましたが、GAS の V8 がネイティブ BigInt と Wasm の i64 ⇄ BigInt 連携（両方向）に対応していることを実機で確認したため外しました。
+  - JSBI が入っていると、Wasm から来るネイティブ BigInt（u64 引数や `DataView.getBigUint64` の値）に JSBI の関数を使うことになり、例外になるか、黙って誤った値になっていました。これで `wasi:random` の `get-random-u64` / `get-insecure-seed`、時差がマイナスのタイムゾーンでの `utc-offset`（`-1n` が `NaN` になっていた）などが壊れていました。
+  - ただし GAS の保存時の構文チェック（`clasp push`）は BigInt リテラル `1n` を拒否します（`ParseError: Unexpected token ILLEGAL`。実行環境の V8 は対応している）。`tools/babel-plugin-bigint-literals.cjs` がリテラルを `BigInt("1")` 呼び出しに書き換えます。値も演算もネイティブのままです。
+  - 再発防止として、`make test-access` の `tools/test_bigint_boundary.cjs` が次を確認します: バンドルに JSBI が無いこと、BigInt リテラル（と数値区切り `1_000`）が残っていないこと（バンドルを構文解析して確認）、64 ビット値が境界をまたぐ経路が動くこと。
 
 ### 計測値 (16 コア Linux, release)
 
@@ -64,7 +68,7 @@ appsscript.json ──► dist/appsscript.json ───────────
 | 選択肢 | 効果 | 採用しなかった理由 |
 | :--- | :--- | :--- |
 | `opt-level = "z"` | Wasm -4% (868→834 KB) | inflate / deflate / SHA-1 のループ最適化が弱まり push/clone の CPU 時間が増える。GAS は 6 分制限があるため `"s"` を維持 |
-| Babel のターゲットを ES2020 にし JSBI 変換を外す | バンドル縮小・BigInt の高速化・ビルド短縮 | GAS V8 はネイティブ BigInt を持つが、実機での検証が必要なため保留 (`babel.config.json`) |
+| Babel のターゲットを ES2020 にする | バンドル縮小・ビルド短縮（jco の async / class などを古い構文に変換しなくなる） | BigInt は実機で確認済みのため JSBI 変換は外した（下記）。他の構文は実機での保存・実行の確認が必要なため保留 (`babel.config.json`) |
 | `wasm-tools strip` で `component-name` セクション (約 19 KB) を除去 | Wasm -2.5% | jco 出力への影響を実機で検証できていないため保留 |
 | 開発中は `make BUILD=debug` | Rust の LTO を省略し反復を高速化 | 既存機能。成果物は大きく遅いので配布には使わない |
 
